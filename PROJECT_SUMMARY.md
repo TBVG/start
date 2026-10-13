@@ -240,3 +240,6 @@ The project is now considered application-layer complete for the current alpha s
 
 ## Alpha 98
 - OSM `turn:lanes` / `change:lanes` / `destination:lanes` semantics now influence physical lane connector selection and legality.
+
+## 2026-10-05 — Spatial Graph Runtime Pass
+Streept now has a first-party versioned spatial graph boundary: offline OSM normalization, PostGIS graph tables, lazy z/x/y graph shards, Rust graph-aware navigation, automatic local graph hydration for navigation sessions, and dataset readiness APIs. See `STREEPT_ALPHA177_SPATIAL_GRAPH_RUNTIME_PASS_2026-10-05.md` and `SPATIAL_GRAPH_PIPELINE.md`.

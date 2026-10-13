@@ -3,7 +3,7 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
+use tower_http::{cors::CorsLayer, compression::CompressionLayer, limit::RequestBodyLimitLayer};
 
 use navigation_backend::{config::Config, database::Database, handlers, models, routes, AppState};
 
@@ -15,6 +15,7 @@ async fn main() -> anyhow::Result<()> {
     // Load configuration
     dotenv::dotenv().ok();
     let config = Config::from_env()?;
+    config.validate_for_runtime()?;
 
     // Capture configuration values needed after AppState takes ownership.
     let allowed_origin = config.cors_origin.clone();
@@ -25,12 +26,18 @@ async fn main() -> anyhow::Result<()> {
 
     // Build application state
     let (ws_tx, _) = tokio::sync::broadcast::channel::<models::WsEvent>(1000);
+    let spatial_manifest = navigation_backend::spatial_data::SpatialManifest::load(navigation_backend::spatial_data::manifest_path_from_env());
+    if config.environment == "production" && !spatial_manifest.is_consistent() {
+        anyhow::bail!("production requires a consistent Streept spatial dataset manifest");
+    }
     let app_state = AppState {
         db: Arc::new(db),
         config: Arc::new(config),
         ws_tx: Arc::new(ws_tx),
         scene_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         scene_tiles: Arc::new(navigation_backend::scene_tiles::SceneTileStore::from_env()),
+        spatial_manifest: Arc::new(spatial_manifest),
+        spatial_graph_store: Arc::new(navigation_backend::spatial_graph_store::SpatialGraphStore::from_env()),
         traffic_cache: Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
         traffic_vehicles: Arc::new(navigation_backend::traffic_vehicles::TrafficVehicleStore::default()),
         route_requests: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -93,8 +100,14 @@ async fn main() -> anyhow::Result<()> {
     // Build router
     let cors = CorsLayer::new()
         .allow_origin(allowed_origin.parse::<HeaderValue>().map_err(|_| anyhow::anyhow!("Invalid CORS_ORIGIN"))?)
-        .allow_methods([axum::http::Method::GET, axum::http::Method::POST, axum::http::Method::OPTIONS])
-        .allow_headers(tower_http::cors::Any);
+        .allow_methods([axum::http::Method::GET, axum::http::Method::POST, axum::http::Method::DELETE, axum::http::Method::OPTIONS])
+        .allow_headers([
+            axum::http::header::CONTENT_TYPE,
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderName::from_static("x-guest-id"),
+            axum::http::HeaderName::from_static("x-client-request-id"),
+            axum::http::HeaderName::from_static("x-vehicle-ingest-token"),
+        ]);
 
     let app = Router::new()
         .route("/health", get(health_check))
@@ -117,6 +130,11 @@ async fn main() -> anyhow::Result<()> {
             HeaderName::from_static("x-permitted-cross-domain-policies"), HeaderValue::from_static("none")
         ))
         .layer(cors)
+        // Compress JSON/metrics/navigation responses and reject oversized bodies
+        // before they reach handlers. This protects memory and reduces mobile
+        // bandwidth on dense route/scene payloads.
+        .layer(CompressionLayer::new())
+        .layer(RequestBodyLimitLayer::new(app_state.config.max_request_body_bytes))
         .with_state(app_state);
 
     // Start server
@@ -139,16 +157,31 @@ async fn health_check() -> Json<Value> {
 
 async fn metrics_check(
     axum::extract::State(state): axum::extract::State<AppState>,
-) -> Json<Value> {
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    if state.config.environment == "production" {
+        let Some(expected) = state.config.metrics_token.as_deref() else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        let supplied = headers.get("x-metrics-token").and_then(|v| v.to_str().ok());
+        if supplied != Some(expected) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
     use std::sync::atomic::Ordering;
-    Json(json!({
+    Ok(Json(json!({
         "service": "streept-backend",
         "route_requests": state.route_requests.load(Ordering::Relaxed),
         "route_failures": state.route_failures.load(Ordering::Relaxed),
         "traffic_requests": state.traffic_requests.load(Ordering::Relaxed),
         "traffic_cache_hits": state.traffic_cache_hits.load(Ordering::Relaxed),
         "route_cache_entries": state.route_cache.read().await.len(),
-    }))
+        "navigation_sessions": state.navigation_sessions.read().await.len(),
+        "scene_tiles_loaded": !state.scene_tiles.is_empty(),
+        "spatial_graph_tiles": state.spatial_graph_store.tile_count(),
+        "environment": state.config.environment.as_str(),
+        "remote_scene_fallback": state.config.remote_scene_fallback,
+    })))
 }
 
 async fn readiness_check(
@@ -158,5 +191,10 @@ async fn readiness_check(
         .fetch_one(state.db.pool())
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    Ok(Json(json!({ "status": "ready", "database": "ok" })))
+    Ok(Json(json!({
+        "status": "ready",
+        "database": "ok",
+        "spatial_dataset_version": state.spatial_manifest.dataset_version,
+        "spatial_manifest_consistent": state.spatial_manifest.is_consistent()
+    })))
 }

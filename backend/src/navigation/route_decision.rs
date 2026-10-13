@@ -95,12 +95,16 @@ fn hazard_penalty(route: &Route3DHighlight, reports: &[NavigationReport]) -> f64
 
     let now = chrono::Utc::now();
     let mut penalty = 0.0;
-    for report in reports {
+    // Bound per-request route-risk work even if a malformed client sends a huge payload.
+    for report in reports.iter().take(512) {
         let Some(reported_at) = parse_time(&report.reported_at) else { continue };
         let Some(expires_at) = parse_time(&report.expires_at) else { continue };
         let ttl = (expires_at - reported_at).num_milliseconds() as f64;
         let age = (now - reported_at).num_milliseconds() as f64;
-        let freshness = if ttl > 0.0 { clamp(1.0 - age / ttl, 0.0, 1.0) } else { 0.2 };
+        // Invalid report lifetimes are not evidence. Previously a non-positive TTL
+        // received a 0.2 freshness score, allowing malformed/expired reports to
+        // influence route ranking indefinitely.
+        let freshness = if ttl > 0.0 { clamp(1.0 - age / ttl, 0.0, 1.0) } else { 0.0 };
         if freshness <= 0.0 { continue; }
         let Some(distance) = super::geometry::point_to_polyline_distance_meters(&report.location, &points) else { continue };
         if distance > 80.0 { continue; }
@@ -134,20 +138,33 @@ fn learned_difficulty(way_ids: &[i64], community: &[RoadIntelligenceInput]) -> (
     let mut difficult = 0usize;
     let mut high_attention = 0usize;
 
+    // A route may contain the same OSM way more than once (loops), and the
+    // community ledger may expose multiple observation windows for one way.
+    // Score each distinct way once, combining valid evidence instead of taking
+    // whichever duplicate happens to appear first in the payload.
+    let mut seen = std::collections::HashSet::new();
     for way_id in way_ids {
-        let Some(item) = community.iter().find(|candidate| candidate.way_id == *way_id) else { continue };
-        if item.observations <= 0 || item.confidence <= 0.0 { continue; }
-        let confidence = clamp(item.confidence, 0.0, 1.0);
-        let evidence = clamp(item.observations as f64 / 12.0, 0.0, 1.0);
-        let w = confidence * (0.35 + evidence * 0.65);
-        weighted += clamp(item.score, 0.0, 100.0) * w;
+        if !seen.insert(*way_id) { continue; }
+        let matching = community.iter().filter(|item| item.way_id == *way_id
+            && item.observations > 0
+            && item.score.is_finite()
+            && item.confidence.is_finite()
+            && item.confidence > 0.0).collect::<Vec<_>>();
+        if matching.is_empty() { continue; }
+        let observation_total = matching.iter().map(|item| item.observations.max(0) as f64).sum::<f64>();
+        if observation_total <= 0.0 { continue; }
+        let combined_score = matching.iter().map(|item| clamp(item.score, 0.0, 100.0) * item.observations.max(0) as f64).sum::<f64>() / observation_total;
+        let combined_confidence = matching.iter().map(|item| clamp(item.confidence, 0.0, 1.0) * item.observations.max(0) as f64).sum::<f64>() / observation_total;
+        let evidence = clamp(observation_total / 12.0, 0.0, 1.0);
+        let w = combined_confidence * (0.35 + evidence * 0.65);
+        weighted += combined_score * w;
         weight += w;
-        if item.score >= 70.0 && confidence >= 0.45 { difficult += 1; }
-        if item.score >= 85.0 && confidence >= 0.65 { high_attention += 1; }
+        if combined_score >= 70.0 && combined_confidence >= 0.45 { difficult += 1; }
+        if combined_score >= 85.0 && combined_confidence >= 0.65 { high_attention += 1; }
     }
 
     let score = if weight > 0.0 { weighted / weight } else { 0.0 };
-    let confidence = clamp(weight / (way_ids.len().max(1) as f64 * 0.75), 0.0, 1.0);
+    let confidence = clamp(weight / (seen.len().max(1) as f64 * 0.75), 0.0, 1.0);
     (score, confidence, difficult, high_attention)
 }
 
@@ -190,4 +207,30 @@ pub fn analyze(request: NavigationAnalysisRequest) -> NavigationAnalysisResponse
     let routes = ranked_indices.iter().map(|index| request.routes[*index].clone()).collect();
     let ranked_profiles = ranked_indices.iter().map(|index| profiles[*index].clone()).collect();
     NavigationAnalysisResponse { routes, profiles: ranked_profiles, ranked_indices }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_report_lifetime_has_no_route_penalty() {
+        let route = Route3DHighlight {
+            provider: Some("test".into()),
+            segments: vec![crate::models::RouteSegment {
+                coords: vec![
+                    crate::models::RouteCoord { lat: 0.0, lng: 0.0, alt: 0.0 },
+                    crate::models::RouteCoord { lat: 0.0, lng: 0.01, alt: 0.0 },
+                ],
+                is_highlighted: true, color: "#00ff88".into(), lane_index: None,
+            }],
+            maneuvers: vec![], duration_seconds: Some(100.0), distance_meters: Some(1000.0),
+        };
+        let malformed = NavigationReport {
+            report_type: "accident".into(), location: Location { lat: 0.0, lng: 0.005 },
+            reported_at: "2026-01-01T00:00:00Z".into(), expires_at: "2025-12-31T23:00:00Z".into(),
+            confirmations: 10, confidence: Some(1.0),
+        };
+        assert_eq!(hazard_penalty(&route, &[malformed]), 0.0);
+    }
 }

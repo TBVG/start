@@ -187,3 +187,34 @@ Completed: movement-aware scene bubble planning, bounded warm/handoff overlap, s
 - [x] Add retiring-scene grace periods for smooth handoff without indefinite residency.
 - [x] Coordinate renderer cleanup with the existing primitive pool through a renderer-neutral release helper.
 - [x] Add deterministic lifecycle tests for late requests, protected bubbles, eviction, and retirement expiry.
+
+
+## Alpha 175 — Production Platform Boundary
+- [x] Centralize routing/geocoding provider selection in the Rust backend.
+- [x] Remove browser-direct routing/geocoding provider fallbacks.
+- [x] Make production scene data explicit: pre-generated Streept tiles are authoritative.
+- [x] Add production environment validation and security configuration.
+- [x] Make map tile providers deployment-configurable.
+- [x] Add release quality-gate workflow for frontend/backend.
+- [x] Expand runtime metrics for session and scene-data readiness.
+
+### Next engineering focus
+Build the controlled Streept Spatial Data Plane: regional OSM ingestion, normalized PostGIS road/lane/restriction storage, deterministic scene-tile generation, and self-hosted routing/geocoding providers.
+
+## Alpha 176 — Controlled Spatial Data Plane foundation
+- [x] Add self-hosted regional OSRM dataset build scripts.
+- [x] Add routing-data deployment boundary and storage guidance.
+- [x] Document the production path from OSM/provider data to Streept scene tiles and Rust intelligence.
+- [x] Add immutable dataset-version manifests shared by graph, scene and routing artifacts.
+- [x] Add normalized PostGIS road/node/lane/junction/connector/restriction schema.
+- [x] Add offline deterministic OSM XML/Overpass-JSON ingestion and scene-tile generation.
+- [x] Make the Rust navigation decision plane graph-aware with explicit topology/restriction context.
+- [x] Add spatial dataset readiness/status API.
+
+### Next engineering block — Alpha 177: Regional Intelligence Runtime
+- [ ] Replace provider-only route metadata with graph-backed route attribution.
+- [x] Add region-aware graph tile loading so the Rust engine can query local graph data without loading an entire country into RAM.
+- [ ] Promote observed maneuver/lane outcomes into versioned road-intelligence features.
+- [ ] Add map freshness/delta ingestion so regional updates do not require full dataset replacement.
+- [ ] Add first-party geocoder/search dataset boundary and offline place index.
+

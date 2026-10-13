@@ -125,6 +125,7 @@
   background: rgba(9,13,16,.9);
   color: #fff;
   font-size: 20px;
+  cursor: pointer;
   display: grid;
   place-items: center;
   box-shadow: 0 8px 20px rgba(0,0,0,.28);
@@ -149,7 +150,9 @@
 .immersive-trip-stat strong { display: block; font-size: 24px; line-height: 1; letter-spacing: -.02em; }
 .immersive-trip-stat span { display: block; margin-top: 5px; color: rgba(255,255,255,.6); font-size: 12px; }
 
-.immersive-collapse-button { margin-left: auto; width: 40px; height: 40px; font-size: 22px; }
+.immersive-collapse-button { margin-left: auto; width: 40px; height: 40px; font-size: 22px; cursor: pointer; }
+.immersive-summary-restore { position:absolute; right:14px; bottom:14px; z-index:24; min-height:38px; padding:0 13px; border:1px solid rgba(255,255,255,.11); border-radius:999px; background:rgba(5,8,11,.88); color:#fff; font:700 11px var(--font-body,sans-serif); box-shadow:0 10px 24px rgba(0,0,0,.3); backdrop-filter:blur(14px); cursor:pointer; }
+.immersive-summary-restore:hover { border-color:rgba(32,242,138,.28); color:#20f28a; }
 
 .immersive-free-badge {
   position: absolute;
@@ -290,3 +293,439 @@
 @media (prefers-reduced-motion: reduce) {
   .immersive-turn-view *, .immersive-turn-view *::before, .immersive-turn-view *::after { animation: none !important; transition-duration: .01ms !important; }
 }
+
+
+/* Navigation-scene UX reset: the 3D world is the product, not a giant HUD. */
+.immersive-top-card {
+  left: 18px;
+  right: auto;
+  top: 18px;
+  width: min(500px, calc(100% - 36px));
+  border-radius: 18px;
+}
+
+.immersive-lane-strip {
+  min-height: 54px;
+  padding: 0 18px;
+}
+
+.immersive-lane-arrow { font-size: 30px; }
+
+.immersive-maneuver-row {
+  padding: 12px 16px 14px;
+}
+
+.immersive-distance { font-size: 28px; }
+.immersive-instruction { font-size: 20px; }
+.immersive-subtitle { font-size: 11px; }
+
+.immersive-bottom-card {
+  left: 18px;
+  right: 18px;
+  bottom: 18px;
+  max-width: 500px;
+  gap: 28px;
+  padding: 12px 14px;
+  border-radius: 16px;
+}
+
+.immersive-side-controls {
+  right: 18px;
+  top: auto;
+  bottom: 92px;
+  transform: none;
+  gap: 8px;
+}
+
+.immersive-side-controls button,
+.immersive-collapse-button {
+  width: 44px;
+  height: 44px;
+}
+
+.immersive-route-label,
+.immersive-free-badge {
+  display: none !important;
+}
+
+@media (max-width: 700px) {
+  .immersive-top-card { left: 10px; top: 10px; width: calc(100% - 20px); }
+  .immersive-bottom-card { left: 10px; right: 10px; bottom: 10px; gap: 14px; }
+  .immersive-side-controls { right: 10px; bottom: 78px; }
+}
+
+/* Final immersive navigation hierarchy. */
+.immersive-turn-view { background: #18231f; }
+.immersive-top-card {
+  left: 18px;
+  right: auto;
+  top: 18px;
+  width: min(460px, calc(100% - 36px));
+  border-radius: 18px;
+  z-index: 30;
+}
+.immersive-bottom-card {
+  left: 18px;
+  right: auto;
+  bottom: 18px;
+  width: min(390px, calc(100% - 36px));
+  max-width: none;
+  gap: 22px;
+  z-index: 30;
+}
+.immersive-side-controls { z-index: 32; }
+.immersive-vignette { z-index: 10; }
+.immersive-road-horizon { z-index: 9; }
+.immersive-cesium { z-index: 0; }
+
+@media (max-width: 700px) {
+  .immersive-top-card { left: 10px; top: 10px; width: calc(100% - 20px); }
+  .immersive-bottom-card { left: 10px; bottom: 10px; width: calc(100% - 20px); gap: 12px; }
+}
+
+.immersive-free-badge {
+  display: block !important;
+  right: 10px;
+  bottom: 8px;
+  font-size: 8px;
+  opacity: .58;
+  z-index: 31;
+}
+
+/* ========================================================================
+   STREEPT IMMERSIVE DRIVER MODE — 2026-10-08 FOUNDATION PASS
+   ======================================================================== */
+.immersive-turn-view {
+  background: linear-gradient(180deg, #8eb7c8 0%, #b7d1d6 48%, #28362f 49%, #17201d 100%);
+}
+
+.immersive-cesium {
+  background: linear-gradient(180deg, #8eb7c8 0%, #c7d8d7 52%, #53614e 53%, #29332f 100%);
+}
+
+.immersive-vignette {
+  background:
+    linear-gradient(180deg, rgba(3,7,9,.14), transparent 20%, transparent 70%, rgba(3,7,9,.38)),
+    radial-gradient(ellipse at 50% 52%, transparent 48%, rgba(2,5,6,.18) 100%);
+}
+
+.immersive-top-card {
+  left: 16px;
+  right: 16px;
+  top: max(12px, env(safe-area-inset-top));
+  width: auto;
+  max-width: none;
+  border-radius: 17px;
+  background: rgba(7,10,12,.88);
+  box-shadow: 0 18px 55px rgba(0,0,0,.28), inset 0 1px 0 rgba(255,255,255,.05);
+}
+
+.immersive-lane-strip {
+  min-height: 50px;
+}
+
+.immersive-lane-arrow {
+  font-size: 27px;
+}
+
+.immersive-maneuver-row {
+  padding: 10px 16px 12px;
+}
+
+.immersive-distance {
+  font-size: 26px;
+}
+
+.immersive-instruction {
+  font-size: 20px;
+}
+
+.immersive-subtitle {
+  max-width: 80vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.immersive-side-controls {
+  right: 16px;
+  bottom: 92px;
+  top: auto;
+  transform: none;
+  gap: 7px;
+}
+
+.immersive-side-controls button {
+  width: 42px;
+  height: 42px;
+}
+
+.immersive-exit-button {
+  min-width: 42px !important;
+}
+
+.immersive-bottom-card {
+  left: 16px;
+  right: 16px;
+  bottom: max(12px, env(safe-area-inset-bottom));
+  max-width: 460px;
+  gap: 24px;
+  padding: 11px 13px;
+  border-radius: 15px;
+  background: rgba(7,10,12,.88);
+}
+
+.immersive-trip-stat strong {
+  font-size: 21px;
+}
+
+.immersive-free-badge {
+  right: 10px;
+  bottom: 2px;
+  opacity: .5;
+}
+
+@media (max-width: 600px) {
+  .immersive-top-card {
+    left: 8px;
+    right: 8px;
+    top: max(8px, env(safe-area-inset-top));
+  }
+
+  .immersive-maneuver-row {
+    padding: 8px 12px 10px;
+  }
+
+  .immersive-instruction {
+    font-size: 18px;
+  }
+
+  .immersive-side-controls {
+    right: 8px;
+    bottom: 78px;
+  }
+
+  .immersive-side-controls button {
+    width: 40px;
+    height: 40px;
+  }
+
+  .immersive-bottom-card {
+    left: 8px;
+    right: 8px;
+    gap: 14px;
+    padding: 9px 10px;
+  }
+}
+
+/* 3D initialization must fail gracefully instead of leaving a blank renderer. */
+.immersive-scene-status,
+.immersive-scene-error {
+  position: absolute;
+  z-index: 40;
+  left: 50%;
+  transform: translateX(-50%);
+  color: #fff;
+  background: rgba(7,10,12,.86);
+  border: 1px solid rgba(255,255,255,.12);
+  box-shadow: 0 14px 40px rgba(0,0,0,.3);
+  backdrop-filter: blur(16px);
+}
+
+.immersive-scene-status {
+  top: 14px;
+  padding: 7px 11px;
+  border-radius: 999px;
+  font-size: 11px;
+}
+
+.immersive-scene-spinner {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  margin-right: 7px;
+  border: 2px solid rgba(255,255,255,.24);
+  border-top-color: #20f28a;
+  border-radius: 50%;
+  animation: immersive-spin .8s linear infinite;
+}
+
+@keyframes immersive-spin { to { transform: rotate(360deg); } }
+
+.immersive-scene-error {
+  top: 50%;
+  width: min(360px, calc(100vw - 32px));
+  padding: 18px;
+  border-radius: 18px;
+  display: grid;
+  gap: 8px;
+  text-align: center;
+}
+
+.immersive-scene-error strong { font-size: 18px; }
+.immersive-scene-error span { color: rgba(255,255,255,.62); font-size: 12px; line-height: 1.4; }
+.immersive-scene-error div { display: flex; justify-content: center; gap: 8px; margin-top: 5px; }
+.immersive-scene-error button {
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid rgba(255,255,255,.12);
+  background: rgba(255,255,255,.06);
+  color: #fff;
+  cursor: pointer;
+  font-weight: 700;
+}
+.immersive-scene-error button:first-child { background: rgba(32,242,138,.12); border-color: rgba(32,242,138,.25); color: #20f28a; }
+
+@media (prefers-reduced-motion: reduce) {
+  .immersive-scene-spinner { animation: none; }
+}
+
+
+/* Driver-first immersive pass: never cover a live scene with a blocking
+   loading curtain. Cesium can progressively populate the world underneath
+   the navigation HUD; a real failure still gets an explicit recovery card. */
+.immersive-scene-status--loading {
+  position: absolute;
+  left: 50%;
+  top: 104px;
+  transform: translateX(-50%);
+  z-index: 19;
+  padding: 7px 10px;
+  border-radius: 999px;
+  background: rgba(5,8,11,.68);
+  border: 1px solid rgba(255,255,255,.08);
+  color: rgba(255,255,255,.64);
+  font-size: 10px;
+  backdrop-filter: blur(12px);
+  pointer-events: none;
+}
+.immersive-scene-status--loading .immersive-scene-spinner { display: none; }
+.immersive-bottom-card {
+  left: 22px;
+  right: auto;
+  bottom: 22px;
+  width: min(440px, calc(100% - 44px));
+  gap: 30px;
+  padding: 14px 16px;
+  border-radius: 16px;
+}
+.immersive-route-label {
+  left: 50%;
+  bottom: 92px;
+  padding: 6px 11px;
+  font-size: 11px;
+  opacity: .82;
+}
+.immersive-side-controls {
+  right: 22px;
+  top: auto;
+  bottom: 22px;
+  transform: none;
+  gap: 8px;
+}
+.immersive-side-controls button {
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+  font-size: 17px;
+}
+.immersive-top-card {
+  left: 22px;
+  right: 22px;
+  top: 18px;
+  width: min(620px, calc(100% - 44px));
+}
+.immersive-lane-strip { min-height: 58px; }
+.immersive-lane-arrow { font-size: 34px; }
+.immersive-instruction { font-size: 21px; }
+.immersive-subtitle { font-size: 10px; }
+@media (max-width:760px) {
+  .immersive-top-card { left: 10px; right: 10px; width: auto; top: 10px; }
+  .immersive-bottom-card { left: 10px; right: 10px; bottom: 10px; width: auto; gap: 16px; padding: 12px; }
+  .immersive-side-controls { right: 10px; bottom: 78px; }
+  .immersive-route-label { bottom: 66px; }
+  .immersive-distance { font-size: 24px; }
+  .immersive-instruction { font-size: 18px; }
+}
+
+
+/* ========================================================================
+   STREEPT R6 — IMMERSIVE DRIVER SURFACE
+   Keep the road visually dominant. Credits/debug labels are not driver UI.
+   ======================================================================== */
+.immersive-route-label,
+.immersive-free-badge {
+  display: none !important;
+}
+.immersive-turn-view::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -4%;
+  width: min(720px, 92vw);
+  height: 15%;
+  transform: translateX(-50%);
+  z-index: 7;
+  pointer-events: none;
+  background: radial-gradient(ellipse at 50% 100%, rgba(5,8,10,.68) 0%, rgba(5,8,10,.30) 42%, transparent 72%);
+}
+.immersive-top-card {
+  width: min(560px, calc(100% - 36px));
+  background: rgba(6,9,11,.90);
+  backdrop-filter: blur(18px) saturate(1.08);
+}
+.immersive-lane-strip {
+  background: linear-gradient(180deg, rgba(255,255,255,.025), transparent);
+}
+.immersive-bottom-card {
+  width: min(410px, calc(100% - 44px));
+  background: rgba(6,9,11,.86);
+  backdrop-filter: blur(18px) saturate(1.08);
+}
+.immersive-side-controls button {
+  background: rgba(6,9,11,.82);
+  backdrop-filter: blur(14px);
+}
+@media (max-width: 760px) {
+  .immersive-top-card { width: auto; }
+  .immersive-bottom-card { width: auto; }
+}
+
+
+/* R7 — REAL DRIVER CAMERA SURFACE
+   Keep the world dominant while giving the lower frame a subtle vehicle
+   reference. This is intentionally a shadow/hood treatment, not a fake HUD. */
+.immersive-turn-view::before {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: -7%;
+  width: min(720px, 92vw);
+  height: 22%;
+  transform: translateX(-50%);
+  z-index: 7;
+  pointer-events: none;
+  background:
+    radial-gradient(ellipse at 50% 100%, rgba(8,11,14,.76) 0%, rgba(8,11,14,.46) 36%, transparent 72%);
+}
+
+.immersive-route-label {
+  opacity: .82;
+  transform: translateX(-50%) translateY(4px);
+}
+
+.immersive-free-badge {
+  right: 12px;
+  bottom: 7px;
+  opacity: .42;
+}
+
+@media (max-width: 600px) {
+  .immersive-turn-view::before { height: 19%; bottom: -5%; }
+  .immersive-free-badge { font-size: 8px; opacity: .32; }
+}
+
+/* STREEPT R8 — WORLD MATERIAL / ANTI-DEBUG PASS */
+.immersive-turn-view canvas { filter: saturate(.92) contrast(1.015); }
+.immersive-turn-view .immersive-scene-loading { background: rgba(22,28,25,.28); }

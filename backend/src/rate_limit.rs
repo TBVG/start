@@ -66,6 +66,20 @@ fn too_many_requests() -> Response {
     (StatusCode::TOO_MANY_REQUESTS, "Too many requests — please slow down.").into_response()
 }
 
+fn client_key(request: &Request, addr: &SocketAddr) -> String {
+    // Nginx is the trusted production edge and forwards the original client
+    // address. Direct connections fall back to the TCP peer. Deployments
+    // exposing the backend directly should not treat arbitrary forwarded
+    // headers as trusted.
+    request.headers()
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.trim().is_empty() && v.len() <= 64)
+        .map(|v| v.trim().to_string())
+        .unwrap_or_else(|| addr.ip().to_string())
+}
+
+
 /// Builds a rate-limiting middleware function for a specific limit. Each
 /// call site gets its own independent limiter — apply via
 /// `.route_layer(axum::middleware::from_fn(limit_report_creation))` etc.
@@ -79,7 +93,8 @@ macro_rules! rate_limit_fn {
         ) -> Response {
             static LIMITER: OnceLock<RateLimiter> = OnceLock::new();
             let limiter = LIMITER.get_or_init(|| RateLimiter::new($max, Duration::from_secs($window_secs)));
-            if limiter.allow(&addr.ip().to_string()) {
+            let key = client_key(&request, &addr);
+            if limiter.allow(&key) {
                 next.run(request).await
             } else {
                 too_many_requests()
@@ -97,7 +112,8 @@ pub async fn limit_global(
 ) -> Response {
     static LIMITER: OnceLock<RateLimiter> = OnceLock::new();
     let limiter = LIMITER.get_or_init(|| RateLimiter::new(600, Duration::from_secs(60)));
-    if limiter.allow(&addr.ip().to_string()) {
+    let key = client_key(&request, &addr);
+    if limiter.allow(&key) {
         next.run(request).await
     } else {
         too_many_requests()
@@ -116,3 +132,10 @@ rate_limit_fn!(limit_parking_reserve, 20, 60); // 20 check-in attempts/min per I
 rate_limit_fn!(limit_billboard_purchase, 10, 60); // 10 purchase attempts/min per IP
 rate_limit_fn!(limit_geocode, 20, 60); // 20 searches/min per IP — protects the public geocoder endpoints from
 // accidental request storms while the backend cache absorbs repeated queries.
+
+// Navigation hot-path limits prevent a single browser/device from consuming
+// the entire process with synthetic GPS floods while leaving normal 1 Hz
+// navigation comfortably below the ceiling.
+rate_limit_fn!(limit_spatial_observations, 30, 60); // 30 observation batches/min per IP
+rate_limit_fn!(limit_navigation_step, 180, 60); // 3 decision requests/sec sustained per IP
+rate_limit_fn!(limit_navigation_session_start, 30, 60);

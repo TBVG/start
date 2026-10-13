@@ -1,7 +1,7 @@
 import { Location, Route3DHighlight, SceneContext } from '../types';
 
 const DB_NAME = 'streept_navigation_v2';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const ROUTE_STORE = 'routes';
 const SCENE_STORE = 'scenes';
 const TRIP_STORE = 'trips';
@@ -21,6 +21,7 @@ function openDb(): Promise<IDBDatabase | null> {
       if (!db.objectStoreNames.contains(ROUTE_STORE)) db.createObjectStore(ROUTE_STORE, { keyPath: 'key' });
       if (!db.objectStoreNames.contains(SCENE_STORE)) db.createObjectStore(SCENE_STORE, { keyPath: 'key' });
       if (!db.objectStoreNames.contains(TRIP_STORE)) db.createObjectStore(TRIP_STORE, { keyPath: 'key' });
+      if (!db.objectStoreNames.contains('pendingReports')) db.createObjectStore('pendingReports', { keyPath: 'clientReportId' });
     };
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => resolve(null);

@@ -26,11 +26,16 @@ export function assessParkingLot(lot: ParkingLot, location: Location|null, route
   const ratio=total>0?occupied/total:1;
   const status=total<=0?'unknown':available<=0?'full':ratio>=0.9?'near-full':ratio>=0.7?'busy':'available';
   const distance=location?distanceMeters(location,lot.location):null;
-  const evidence=total>0?0.7:0;
+  // Capacity is useful evidence, but crowdsourced/heartbeat-derived occupancy
+  // is not ground truth. Keep confidence conservative so UI can distinguish
+  // reported availability from guaranteed spaces.
+  const evidence=total>0?0.55:0;
   const routeProximityScore = routeLocations.length ? clamp01(1 - Math.min(...routeLocations.map(p => distanceMeters(p, lot.location))) / 300) : 0;
   const destination = routeLocations.length ? routeLocations[routeLocations.length - 1] : null;
   const destinationProximityScore = destination ? clamp01(1 - distanceMeters(destination, lot.location) / 500) : 0;
-  return { lotId:lot.id, routeProximityScore, destinationProximityScore, availability:available, availableSpaces:available, occupancyRatio:ratio, distanceMeters:distance, status, confidence:clamp01(evidence+(location?0.2:0)) };
+  const hasSaneCapacity = total > 0 && Number.isFinite(lot.total_spaces) && Number.isFinite(lot.occupied_spaces);
+  const confidence = clamp01(evidence + (location ? 0.2 : 0) + (hasSaneCapacity ? 0.1 : 0));
+  return { lotId:lot.id, routeProximityScore, destinationProximityScore, availability:available, availableSpaces:available, occupancyRatio:ratio, distanceMeters:distance, status, confidence };
 }
 
 export function rankParkingLots(lots: ParkingLot[], location: Location|null, maxResults=5, routeLocations: Location[] = []): Array<ParkingLot & { intelligence: ParkingIntelligence }> {

@@ -65,6 +65,22 @@ export async function analyzeNavigationRoutes(
 }
 
 export interface RustNavigationDecision {
+  route_tracking: {
+    next_maneuver_index: number | null;
+    next_maneuver_distance_meters: number | null;
+    maneuver_passed: boolean;
+    matched_location: { lat: number; lng: number } | null;
+    progress_meters: number;
+    distance_from_route_meters: number;
+    confidence: number;
+    on_route: boolean;
+    off_route: boolean;
+    segment_index: number | null;
+    distance_remaining_meters: number | null;
+    destination_distance_meters: number | null;
+    arrived: boolean;
+  };
+  navigation_state: { phase: 'idle' | 'previewing' | 'navigating' | 'rerouting' | 'arrived'; session_active: boolean };
   spatial_intelligence: {
     road_class: string;
     road_name: string | null;

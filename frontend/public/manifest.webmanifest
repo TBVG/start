@@ -5,5 +5,21 @@
   "display": "standalone",
   "background_color": "#0d1114",
   "theme_color": "#0d1114",
-  "description": "Predictive navigation with immersive turn guidance."
+  "description": "Predictive navigation with immersive turn guidance.",
+  "icons": [
+    {
+      "src": "/streept-mark.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": [
+    "navigation",
+    "maps",
+    "utilities"
+  ],
+  "scope": "/",
+  "lang": "en",
+  "orientation": "any"
 }

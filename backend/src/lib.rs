@@ -7,9 +7,13 @@ pub mod geocode;
 pub mod handlers;
 pub mod models;
 pub mod navigation;
+pub mod providers;
 pub mod rate_limit;
 pub mod routes;
 pub mod scene_tiles;
+pub mod spatial_data;
+pub mod spatial_graph;
+pub mod spatial_graph_store;
 pub mod websocket;
 pub mod traffic_vehicles;
 
@@ -27,6 +31,8 @@ pub struct AppState {
     /// Short-lived server cache for maneuver-local OSM geometry.
     pub scene_cache: Arc<tokio::sync::RwLock<HashMap<String, (Instant, models::SceneContext)>>>,
     pub scene_tiles: Arc<scene_tiles::SceneTileStore>,
+    pub spatial_manifest: Arc<spatial_data::SpatialManifest>,
+    pub spatial_graph_store: Arc<spatial_graph_store::SpatialGraphStore>,
     pub traffic_cache: Arc<tokio::sync::RwLock<HashMap<String, (Instant, Vec<models::Report>)>>>,
     /// Provider-neutral live vehicle telemetry. Empty until a real telemetry
     /// adapter publishes observations; no synthetic vehicles are generated.
@@ -56,6 +62,8 @@ impl AppState {
             ws_tx: Arc::new(ws_tx),
             scene_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             scene_tiles: Arc::new(scene_tiles::SceneTileStore::from_env()),
+            spatial_manifest: Arc::new(spatial_data::SpatialManifest::load(spatial_data::manifest_path_from_env())),
+            spatial_graph_store: Arc::new(spatial_graph_store::SpatialGraphStore::from_env()),
             traffic_cache: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             traffic_vehicles: Arc::new(traffic_vehicles::TrafficVehicleStore::default()),
             route_requests: Arc::new(AtomicU64::new(0)),

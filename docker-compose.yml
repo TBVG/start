@@ -6,10 +6,10 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
     ports:
-      # Keep PostgreSQL off the common host port so verification can run
+      # Use a distinct host port so this version can run alongside R34 or local PostgreSQL
       # alongside another local Postgres/container without a bind conflict.
-      # Override with STREEPT_POSTGRES_PORT=5432 when that port is free.
-      - "${STREEPT_POSTGRES_PORT:-5433}:5432"
+      # Override with STREEPT_POSTGRES_PORT if you need a different host port.
+      - "${STREEPT_POSTGRES_PORT:-5434}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -22,19 +22,32 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    ports:
-      - "3001:3001"
+    expose:
+      - "3001"
+    volumes:
+      - ./spatial-data:/data/spatial:ro
     environment:
       DATABASE_URL: postgresql://postgres:postgres@postgres:5432/navigation_app
       # Optional for local development; backend generates a per-process secret if absent.
       JWT_SECRET: ${JWT_SECRET:-}
       OSRM_URL: ${OSRM_URL:-https://router.project-osrm.org}
       ROUTING_URL: ${ROUTING_URL:-https://router.project-osrm.org}
-      ROUTING_FALLBACK_URL: ${ROUTING_FALLBACK_URL:-}
+      ROUTING_FALLBACK_URL: ${ROUTING_FALLBACK_URL:-https://routing.openstreetmap.de/routed-car}
       TRAFFIC_REFRESH_SECONDS: ${TRAFFIC_REFRESH_SECONDS:-30}
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
       ROUTE_CACHE_TTL_SECONDS: ${ROUTE_CACHE_TTL_SECONDS:-30}
       STREEPT_SCENE_TILES_FILE: ${STREEPT_SCENE_TILES_FILE:-}
+      STREEPT_SPATIAL_MANIFEST: ${STREEPT_SPATIAL_MANIFEST:-/data/spatial/manifest.json}
+      STREEPT_SPATIAL_GRAPH_TILES: ${STREEPT_SPATIAL_GRAPH_TILES:-/data/spatial/graph-tiles}
+      STREEPT_ENV: ${STREEPT_ENV:-development}
+      STREEPT_REMOTE_SCENE_FALLBACK: ${STREEPT_REMOTE_SCENE_FALLBACK:-}
+      GEOCODER_URL: ${GEOCODER_URL:-https://photon.komoot.io/api}
+      MAP_TILE_URL: ${MAP_TILE_URL:-https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}}
+      MAP_LABEL_TILE_URL: ${MAP_LABEL_TILE_URL:-}
+      IMAGERY_TILE_URL: ${IMAGERY_TILE_URL:-https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}}
+      OVERPASS_URL: ${OVERPASS_URL:-https://overpass-api.de/api/interpreter}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      MAX_REQUEST_BODY_BYTES: ${MAX_REQUEST_BODY_BYTES:-524288}
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:3001/ready >/dev/null 2>&1"]
       interval: 10s
@@ -53,6 +66,8 @@ services:
         VITE_API_URL: ${VITE_API_URL:-/api}
         VITE_WS_URL: ${VITE_WS_URL:-/ws}
         VITE_SCENE_TILE_URL: ${VITE_SCENE_TILE_URL:-}
+        VITE_MAP_TILE_URL: ${VITE_MAP_TILE_URL:-}
+        VITE_MAP_LABEL_TILE_URL: ${VITE_MAP_LABEL_TILE_URL:-}
     ports:
       - "3000:3000"
     healthcheck:

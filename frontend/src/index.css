@@ -112,3 +112,37 @@ button:not(:disabled), [role='button'] {
   .App { min-height: 100dvh; height: 100dvh; }
   #root { min-height: 100dvh; height: 100dvh; }
 }
+
+/* STREEPT FINAL PRODUCT PASS — stable viewport + tactile controls. */
+html, body { width: 100%; min-height: 100%; }
+body { text-wrap: pretty; }
+
+@media (hover: none) {
+  button:not(:disabled):hover, [role='button']:hover { transform: none; }
+}
+
+@media (max-width: 700px) {
+  .network-banner {
+    top: max(8px, env(safe-area-inset-top));
+    max-width: calc(100vw - 20px);
+    text-align: center;
+  }
+}
+
+@supports (height: 100svh) {
+  .App, #root { min-height: 100svh; }
+}
+
+
+/* R31 focused fix — remove the narrow right-edge gutter. The app previously
+   mixed 100vw with 100% sizing; on browsers with a reserved scrollbar or a
+   fractional viewport width this can leave the page background exposed beside
+   the map. Use the layout width consistently for the app root. */
+html, body, #root {
+  width: 100%;
+  max-width: 100%;
+  margin-right: 0;
+}
+#root {
+  overflow: hidden;
+}

@@ -9,7 +9,7 @@ license = "AGPL-3.0-or-later"
 axum = { version = "0.7", features = ["ws", "macros"] }
 tokio = { version = "1", features = ["full"] }
 tower = "0.4"
-tower-http = { version = "0.5", features = ["cors", "trace", "set-header"] }
+tower-http = { version = "0.5", features = ["cors", "trace", "set-header", "compression-gzip", "limit"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 

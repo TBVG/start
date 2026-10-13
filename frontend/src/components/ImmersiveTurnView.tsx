@@ -62,6 +62,9 @@ interface Props {
   sceneContext?: SceneContext | null;
   billboards?: Billboard[];
   navigationSnapshot?: NavigationEngineSnapshot | null;
+  voiceEnabled?: boolean;
+  onToggleVoice?: () => void;
+  onExit?: () => void;
 }
 
 type SceneData = SceneContext;
@@ -98,7 +101,7 @@ const lerpAngle = (a: number, b: number, t: number) => {
   return (a + delta * t + 360) % 360;
 };
 
-const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, remainingMeters, speedMps = 0, onSceneContext, destinationLabel, currentLaneIndex = null, currentLaneConfidence = 0, laneExecution = null, liveTrafficVehicles = [], sceneContext = null, billboards = [], navigationSnapshot = null }) => {
+const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, remainingMeters, speedMps = 0, onSceneContext, destinationLabel, currentLaneIndex = null, currentLaneConfidence = 0, laneExecution = null, liveTrafficVehicles = [], sceneContext = null, billboards = [], navigationSnapshot = null, voiceEnabled = true, onToggleVoice, onExit }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewerRef = useRef<any>(null);
   const rafRef = useRef<number | null>(null);
@@ -107,7 +110,9 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
   const sceneCacheRef = useRef<Map<string, SceneData>>(new Map());
   const sceneFetchedAtRef = useRef(new SceneFreshnessTracker());
   const cameraTargetRef = useRef<{ location: Location; bearing: number } | null>(null);
+  const resizeObserverRef = useRef<ResizeObserver | null>(null);
   const cameraCurrentRef = useRef<{ location: Location; bearing: number } | null>(null);
+  const cameraZoomRef = useRef(0);
   const hasInitialCameraRef = useRef(false);
   const staticPrimitiveRef = useRef<any>(null);
   const sceneGenerationRef = useRef(0);
@@ -129,6 +134,9 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
   const sceneContextFromCallbackRef = useRef<SceneContext | null>(null);
   const [dynamicSceneContext, setDynamicSceneContext] = useState<SceneContext | null>(null);
   const [renderQualityTier, setRenderQualityTier] = useState<RenderQualityTier>('high');
+  const [showTripSummary, setShowTripSummary] = useState(true);
+  const [sceneStatus, setSceneStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [sceneAttempt, setSceneAttempt] = useState(0);
   const adaptiveQualityRef = useRef(new AdaptiveRenderQuality());
   const runtimeFrameMonitorRef = useRef(new RuntimeFrameMonitor());
   const guidanceSmootherRef = useRef(new GuidanceTransitionSmoother(650));
@@ -141,6 +149,7 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
   useEffect(() => {
     let cancelled = false;
     destroyedRef.current = false;
+    setSceneStatus('loading');
 
     const start = async () => {
       if (!containerRef.current) return;
@@ -148,18 +157,13 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
         const Cesium = await loadCesium();
         if (cancelled || !containerRef.current) return;
 
-        // Use an open global quantized-mesh terrain source when available.
-        // It gives the first-person scene real elevation instead of a flat
-        // ellipsoid while keeping the default build free of ion/API keys.
-        let terrainProvider = new Cesium.EllipsoidTerrainProvider();
-        try {
-          terrainProvider = await Cesium.CesiumTerrainProvider.fromUrl(
-            'https://terrain.reearth.land/cesium-mesh/ellipsoid',
-            { requestVertexNormals: true, requestWaterMask: true }
-          );
-        } catch (terrainError) {
-          console.warn('Open terrain unavailable; falling back to ellipsoid.', terrainError);
-        }
+        // Keep the default scene deterministic and instant. The generated
+        // Streept road/building geometry is authored against the ellipsoid;
+        // attaching an arbitrary remote terrain mesh can put that geometry
+        // below/above the ground and is also a new failure point during a turn.
+        // A real terrain endpoint can be opted into later without changing the
+        // navigation contract.
+        const terrainProvider = new Cesium.EllipsoidTerrainProvider();
 
         const viewer = new Cesium.Viewer(containerRef.current, {
           animation: false,
@@ -176,20 +180,33 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
           terrainProvider,
         });
         viewerRef.current = viewer;
-        viewer.scene.backgroundColor = Cesium.Color.fromCssColorString('#9fc4d7');
-        viewer.scene.globe.baseColor = Cesium.Color.fromCssColorString('#6fa85a');
+        setSceneStatus('ready');
+        resizeObserverRef.current?.disconnect();
+        if (containerRef.current && typeof ResizeObserver !== 'undefined') {
+          resizeObserverRef.current = new ResizeObserver(() => {
+            if (viewer.isDestroyed() || !containerRef.current) return;
+            const rect = containerRef.current.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) viewer.resize();
+          });
+          resizeObserverRef.current.observe(containerRef.current);
+        }
+        viewer.scene.backgroundColor = Cesium.Color.fromCssColorString('#b8d4e3');
+        viewer.scene.globe.baseColor = Cesium.Color.fromCssColorString('#93ad88');
+        viewer.scene.globe.show = true;
         viewer.scene.globe.maximumScreenSpaceError = 0.5;
-        viewer.scene.fog.density = 0.00010;
         // Cesium's tile LOD knobs are also respected if a real 3D tileset is
         // introduced later; the local generated scene uses the same near/far
         // philosophy below.
         (viewer.scene as any).dynamicScreenSpaceError = true;
         viewer.scene.globe.enableLighting = true;
         viewer.scene.globe.depthTestAgainstTerrain = true;
-        viewer.scene.globe.showGroundAtmosphere = true;
-        viewer.scene.skyAtmosphere.show = true;
-        viewer.scene.fog.enabled = true;
-        viewer.scene.fog.density = 0.00012;
+        // Keep the near-ground scene readable even when remote imagery tiles
+        // fail. Strong atmospheric fog at a 1.5m camera height can wash the
+        // entire horizon brown and hide the generated road corridor.
+        viewer.scene.globe.showGroundAtmosphere = false;
+        viewer.scene.skyAtmosphere.show = false;
+        if (viewer.scene.skyBox) viewer.scene.skyBox.show = false;
+        viewer.scene.fog.enabled = false;
         viewer.scene.screenSpaceCameraController.enableCollisionDetection = false;
         viewer.scene.highDynamicRange = true;
         // Render above 1x on dense displays so lane/building edges stay crisp.
@@ -212,7 +229,9 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
         (viewer.scene as any).foveatedScreenSpaceError = true;
         (viewer.scene as any).foveatedTimeDelay = 0.12;
         viewer.scene.postProcessStages.fxaa.enabled = true;
-        viewer.camera.frustum.fov = Cesium.Math.toRadians(76);
+        // A narrower driver-view lens avoids the extreme horizon distortion
+        // that makes roads look like thin lines at the bottom of the frame.
+        viewer.camera.frustum.fov = Cesium.Math.toRadians(64);
 
         // Minimal driver vehicle: deliberately generated from primitives so
         // the immersive view has no external 3D-model dependency.
@@ -239,19 +258,32 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
           },
         });
 
-        // Use a public aerial basemap underneath the OSM-derived geometry.
-        // This is intentionally an imagery layer, not a paid SDK or API-key
-        // dependency. If the imagery service is unavailable, the generated
-        // road/building scene remains fully usable.
+        // Give the street-level scene a real, readable ground texture. The
+        // generated Streept road geometry is the navigation authority; open
+        // OSM imagery provides a stable visual base and the aerial layer is
+        // only a subtle enhancement when it is available. This avoids the
+        // black/brown empty-world appearance seen when the aerial proxy is
+        // unavailable or returns sparse tiles.
+        try {
+          const osmImagery = new Cesium.UrlTemplateImageryProvider({
+            url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+            maximumLevel: 19,
+            credit: '© OpenStreetMap contributors',
+          });
+          viewer.imageryLayers.addImageryProvider(osmImagery);
+        } catch (imageryError) {
+          console.warn('OpenStreetMap imagery unavailable; generated scene remains active.', imageryError);
+        }
         try {
           const imagery = new Cesium.UrlTemplateImageryProvider({
-            url: 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-            maximumLevel: 21,
+            url: '/api/imagery-tile/{z}/{x}/{y}',
+            maximumLevel: 19,
             credit: 'Esri, Maxar, Earthstar Geographics, and the GIS User Community',
           });
-          viewer.imageryLayers.addImageryProvider(imagery);
+          const imageryLayer = viewer.imageryLayers.addImageryProvider(imagery);
+          imageryLayer.alpha = 0.10;
         } catch (imageryError) {
-          console.warn('High-resolution aerial imagery unavailable; using generated scene.', imageryError);
+          console.warn('Aerial imagery unavailable; continuing with OSM imagery.', imageryError);
         }
         await renderScene(Cesium, viewer, route, maneuver, sceneCacheRef.current, sceneKeyRef, hasInitialCameraRef, staticPrimitiveRef, sceneGenerationRef.current, sceneGenerationRef, onSceneContext, currentLaneIndex, currentLaneConfidence, destinationLabel, laneExecution, userLocation, speedMps, liveTrafficVehicles, trafficVehicleEntitiesRef, null, scenePlanRef, guidanceEntitiesRef, vehicleEntityRef, sceneChunkPrimitivesRef, sceneChunkEntitiesRef, adaptiveQualityRef.current.getTier(), billboards, guidanceSmootherRef, sceneFetchedAtRef, sceneResidencyRef, scenePrimitivePoolRef, sceneLifecycleRef, sceneReacquisitionLocationRef, sceneChunkRetireAtRef, cameraTargetRef, immersiveNavigationState, navigationSnapshot, remainingMeters);
 
@@ -287,7 +319,7 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
               location: target.location,
               bearing: target.bearing,
             };
-            const t = 0.085;
+            const t = 0.11;
             current.location = {
               lat: lerp(current.location.lat, target.location.lat, t),
               lng: lerp(current.location.lng, target.location.lng, t),
@@ -295,22 +327,20 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
             current.bearing = lerpAngle(current.bearing, target.bearing, t);
             cameraCurrentRef.current = current;
 
-            // Driver-perspective camera: keep the vehicle near the lower third
-            // of the frame and look farther ahead as speed rises. This is the
-            // actual immersive turn view, rather than a top-down 3D map.
-            const liveRemaining = remainingMetersRef.current ?? 42;
-            const speedHint = Math.max(0, Math.min(28, liveRemaining / 2));
-            const lookAheadMeters = Math.max(38, Math.min(78, 44 + speedHint));
-            const lookAhead = destinationPoint(current.location, current.bearing, lookAheadMeters);
-            const cameraSpot = destinationPoint(current.location, (current.bearing + 180) % 360, 3.2);
-            const position = Cesium.Cartesian3.fromDegrees(cameraSpot.lng, cameraSpot.lat, 2.05);
-            const targetPosition = Cesium.Cartesian3.fromDegrees(lookAhead.lng, lookAhead.lat, 2.35);
-            const direction = Cesium.Cartesian3.normalize(
-              Cesium.Cartesian3.subtract(targetPosition, position, new Cesium.Cartesian3()),
-              new Cesium.Cartesian3()
-            );
-            const up = Cesium.Cartesian3.normalize(position, new Cesium.Cartesian3());
-            viewer.camera.setView({ destination: position, orientation: { direction, up } });
+            // Use Cesium's local heading/pitch frame instead of deriving a
+            // world-space direction vector. At street height, tiny errors in
+            // direction/up orthogonality can point the camera at the sky. A
+            // stable downward pitch keeps the actual road in the driver's view.
+            const zoom = cameraZoomRef.current;
+            const cameraBackMeters = Math.max(1.8, 2.65 - zoom * 0.25);
+            const cameraHeightMeters = Math.max(1.45, 1.68 - zoom * 0.06);
+            const cameraSpot = destinationPoint(current.location, (current.bearing + 180) % 360, cameraBackMeters);
+            const position = Cesium.Cartesian3.fromDegrees(cameraSpot.lng, cameraSpot.lat, cameraHeightMeters);
+            const pitchDegrees = Math.max(-15, Math.min(-10, -12.5 + zoom * 0.7));
+            viewer.camera.setView({
+              destination: position,
+              orientation: { heading: Cesium.Math.toRadians(current.bearing), pitch: Cesium.Math.toRadians(pitchDegrees), roll: 0 },
+            });
 
             // A lightweight vehicle marker makes the 3D scene read as a
             // navigation experience: the driver can see where the car is
@@ -332,6 +362,7 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
         rafRef.current = requestAnimationFrame(tick);
       } catch (error) {
         console.error('Immersive turn view failed to initialize:', error);
+        if (!cancelled) setSceneStatus('error');
       }
     };
 
@@ -341,6 +372,8 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
       cancelled = true;
       destroyedRef.current = true;
       sceneGenerationRef.current += 1;
+      resizeObserverRef.current?.disconnect();
+      resizeObserverRef.current = null;
       sceneLifecycleRef.current.dispose();
       sceneBubbleStreamerRef.current?.reset();
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
@@ -360,7 +393,7 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
         viewerRef.current = null;
       }
     };
-  }, []);
+  }, [sceneAttempt]);
 
   useEffect(() => {
     const viewer = viewerRef.current;
@@ -466,7 +499,10 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
   }, [userLocation, maneuver, route, remainingMeters]);
 
   const durationMinutes = route?.duration_seconds != null ? Math.max(1, Math.round(route.duration_seconds / 60)) : null;
-  const distanceMiles = route?.distance_meters != null ? (route.distance_meters / 1609.344).toFixed(1) : null;
+  const useMetricUnits = typeof navigator === 'undefined' ? true : !/^en-US(?:-|$)/i.test(navigator.language || '');
+  const tripDistanceLabel = route?.distance_meters == null ? null : useMetricUnits
+    ? `${(route.distance_meters / 1000).toFixed(route.distance_meters < 10000 ? 1 : 0)} km`
+    : `${(route.distance_meters / 1609.344).toFixed(route.distance_meters < 16093 ? 1 : 0)} mi`;
   const arrival = durationMinutes != null
     ? new Date(Date.now() + durationMinutes * 60_000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
     : null;
@@ -482,7 +518,10 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
       : ['↑', '↑', '↑', '↑', '↑'];
   const arrows = laneArrows.length > 0 ? laneArrows : fallbackArrows;
   const highlightIndex = currentLaneIndex != null ? Math.min(arrows.length - 1, Math.max(0, currentLaneIndex)) : (arrows.length > 0 ? Math.min(arrows.length - 1, Math.max(0, arrows.length - 2)) : 0);
-  const instruction = maneuver?.instruction ?? 'Follow the route';
+  const rawInstruction = maneuver?.instruction?.trim() ?? '';
+  const instruction = !rawInstruction || rawInstruction.toLowerCase() === 'depart' || rawInstruction.toLowerCase().startsWith('depart ')
+    ? 'Start driving'
+    : rawInstruction;
   const exitMatch = instruction.match(/\b(?:exit|junction|ramp)\s+([A-Za-z0-9-]+)/i);
   const junctionGuidance = deriveJunctionGuidanceState(
     navigationSnapshot?.spatialIntelligence.intersectionIntelligence,
@@ -496,6 +535,23 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
       <div className="immersive-vignette" />
       <div className="immersive-road-horizon" />
 
+      {sceneStatus === 'loading' && (
+        <div className="immersive-scene-status immersive-scene-status--loading" role="status">
+          <span className="immersive-scene-spinner" />
+          Preparing 3D road view…
+        </div>
+      )}
+      {sceneStatus === 'error' && (
+        <div className="immersive-scene-error" role="alert">
+          <strong>3D view unavailable</strong>
+          <span>Streept will keep navigation running on the map.</span>
+          <div>
+            <button type="button" onClick={() => setSceneAttempt((value) => value + 1)}>Try again</button>
+            <button type="button" onClick={onExit}>Back to map</button>
+          </div>
+        </div>
+      )}
+
       <section className="immersive-top-card" aria-label="Upcoming maneuver">
         <div className="immersive-lane-strip">
           {arrows.map((arrow, index) => (
@@ -506,7 +562,7 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
         </div>
         <div className="immersive-maneuver-row">
           <div>
-            <div className="immersive-distance">{remainingMeters !== null ? `${Math.max(0, Math.round(remainingMeters))} m` : 'Upcoming'}</div>
+            <div className="immersive-distance">{remainingMeters !== null ? (remainingMeters < 1000 ? `${Math.max(0, Math.round(remainingMeters))} m` : `${(remainingMeters / 1000).toFixed(1)} km`) : 'Upcoming'}</div>
             <div className="immersive-instruction">{instruction}</div>
             <div className="immersive-subtitle">{maneuver?.lanes?.length ? `${maneuver.lanes.length}-lane approach · predictive turn preview` : 'Predictive turn preview'}{currentLaneIndex != null ? ` · You are in lane ${currentLaneIndex + 1}` : ''}{laneExecution?.phase === 'changing' ? ' · Changing lane' : laneExecution?.phase === 'completed' ? ' · Lane change complete' : laneExecution?.phase === 'missed' ? ' · Lane change missed' : ''}</div>
             {junctionGuidance.label && <div className={`immersive-junction-state is-${junctionGuidance.urgency}`}>
@@ -518,31 +574,37 @@ const ImmersiveTurnView: React.FC<Props> = ({ route, userLocation, maneuver, rem
         </div>
       </section>
 
-      <div className="immersive-side-controls" aria-hidden="true">
-        <button type="button">🔊</button>
-        <button type="button">⌖</button>
-        <button type="button">＋</button>
+      <div className="immersive-side-controls" aria-label="3D view controls">
+        <button type="button" className="immersive-exit-button" onClick={onExit} aria-label="Return to 2D map">2D</button>
+        <button type="button" onClick={onToggleVoice} aria-label={voiceEnabled ? 'Mute voice guidance' : 'Enable voice guidance'}>{voiceEnabled ? '🔊' : '🔇'}</button>
+        <button type="button" onClick={() => { cameraZoomRef.current = 0; }} aria-label="Reset 3D camera">⌖</button>
+        <button type="button" onClick={() => { cameraZoomRef.current = Math.min(2.5, cameraZoomRef.current + 1); }} aria-label="Zoom 3D view in">＋</button>
+        <button type="button" onClick={() => { cameraZoomRef.current = Math.max(-2, cameraZoomRef.current - 1); }} aria-label="Zoom 3D view out">−</button>
       </div>
 
-      <div className="immersive-route-label">{maneuver?.instruction?.split(' ').slice(-3).join(' ') || 'STREEPT ROUTE'}</div>
+      <div className="immersive-route-label">{instruction === 'Start driving' ? 'STREEPT ROUTE' : instruction.split(' ').slice(-3).join(' ')}</div>
 
-      <section className="immersive-bottom-card" aria-label="Trip summary">
-        <div className="immersive-trip-stat">
-          <strong>{arrival ?? '--:--'}</strong>
-          <span>arrival</span>
-        </div>
-        <div className="immersive-trip-stat">
-          <strong>{durationMinutes ?? '--'}</strong>
-          <span>min</span>
-        </div>
-        <div className="immersive-trip-stat">
-          <strong>{distanceMiles ?? '--'}</strong>
-          <span>mi</span>
-        </div>
-        <button className="immersive-collapse-button" type="button" aria-label="Collapse trip summary">⌃</button>
-      </section>
+      {showTripSummary ? (
+        <section className="immersive-bottom-card" aria-label="Trip summary">
+          <div className="immersive-trip-stat">
+            <strong>{arrival ?? '--:--'}</strong>
+            <span>arrival</span>
+          </div>
+          <div className="immersive-trip-stat">
+            <strong>{durationMinutes ?? '--'}</strong>
+            <span>min</span>
+          </div>
+          <div className="immersive-trip-stat">
+            <strong>{tripDistanceLabel ?? '--'}</strong>
+            <span>distance</span>
+          </div>
+          <button className="immersive-collapse-button" type="button" onClick={() => setShowTripSummary(false)} aria-label="Collapse trip summary">⌃</button>
+        </section>
+      ) : (
+        <button className="immersive-summary-restore" type="button" onClick={() => setShowTripSummary(true)} aria-label="Show trip summary">⌃ Trip</button>
+      )}
 
-      <div className="immersive-free-badge">Aerial imagery + OpenStreetMap 3D · no Streept API key</div>
+      <div className="immersive-free-badge">© OpenStreetMap contributors · Esri aerial imagery · Streept 3D</div>
     </div>
   );
 };
@@ -605,7 +667,7 @@ async function renderScene(
     : `route:${routeKey}`;
   const scenePlan = buildSceneRenderPlan(providedSceneContext, maneuver?.location ?? coords[0]);
   const sceneFreshness = maneuver && sceneFreshnessRef ? sceneFreshnessRef.current.getPlan(sceneKey) : null;
-  const billboardSafety = assessBillboardSafety({ distanceToManeuverMeters: navigationSnapshot?.spatialIntelligence.maneuverDistanceMeters ?? remainingMeters, maneuverCritical: Boolean(navigationSnapshot?.spatialPriorities?.some((p: { priority?: string }) => p.priority === 'critical-navigation')), speedMps: speedMps ?? 0 });
+  const billboardSafety = assessBillboardSafety({ distanceToManeuverMeters: navigationSnapshot?.spatialIntelligence.maneuverDistanceMeters ?? remainingMeters, maneuverCritical: Boolean(navigationSnapshot?.spatialPriorities?.some((p: { priority?: string }) => p.priority === 'critical-navigation')), speedMps });
   const sceneAgeMs = sceneFreshness?.ageMs ?? null;
   const chunks = splitSceneIntoChunks(providedSceneContext, maneuver?.location ?? coords[0]);
   const billboardKey = (billboardSafety.allowed ? billboards : []).map((billboard) => `${billboard.id}:${billboard.ad_image_url ?? ''}:${billboard.display_end ?? ''}:${billboard.is_purchased ? 'live' : 'empty'}`).sort().join('|');
@@ -670,8 +732,8 @@ async function renderScene(
       const chunkPrimitives = sceneChunkPrimitivesRef?.current ?? new Map<string, any>();
       const chunkEntities = sceneChunkEntitiesRef?.current ?? new Map<string, Set<any>>();
       const previousCenter = sceneReacquisitionLocationRef?.current ?? null;
-      const existingKeys = new Set(chunkPrimitives.keys());
-      const staleKeys = sceneFreshness?.state === 'stale' ? new Set(existingKeys) : new Set<string>();
+      const existingKeys: Set<string> = new Set<string>(Array.from(chunkPrimitives.keys()).map(String));
+      const staleKeys: Set<string> = sceneFreshness?.state === 'stale' ? new Set<string>(existingKeys) : new Set<string>();
       const predictivePlan = buildPredictiveScenePrefetchPlan(route, center, speedMps ?? 0, route.maneuvers ?? [], allChunks, renderQualityTier);
       const reacquisition = buildSceneReacquisitionPlan(allChunks, center, previousCenter, existingKeys, staleKeys, renderQualityTier, predictivePlan.orderedChunkKeys);
       const chunkByKey = new Map(allChunks.map((chunk) => [chunk.key, chunk]));
@@ -787,15 +849,20 @@ async function renderScene(
   viewer.scene.primitives.add(scenePrimitives);
   staticPrimitiveRef.current = scenePrimitives;
 
-  // Give the first render a useful establishing shot. The live camera loop
-  // will smoothly take over as soon as a GPS target exists.
+  // Do not fly the camera through an establishing shot during navigation.
+  // A fly animation briefly shows a top-down/debug-like frame before the
+  // driver camera takes over. If GPS is already available, seed the camera
+  // directly on the driver's sightline; otherwise the persistent animation
+  // loop will take over as soon as a target arrives.
   if (!hasInitialCameraRef.current) {
-    const first = coords[0];
+    const seed = userLocation ?? coords[0];
     const second = coords[Math.min(4, coords.length - 1)];
-    viewer.camera.flyTo({
-      destination: Cesium.Cartesian3.fromDegrees(first.lng, first.lat, 12),
-      orientation: { heading: Cesium.Math.toRadians(bearingDegrees(first, second)), pitch: Cesium.Math.toRadians(-4), roll: 0 },
-      duration: 0.5,
+    const seedBearing = userLocation ? bearingDegrees(seed, second) : bearingDegrees(coords[0], second);
+    const seedBack = destinationPoint(seed, (seedBearing + 180) % 360, 2.4);
+    const seedPosition = Cesium.Cartesian3.fromDegrees(seedBack.lng, seedBack.lat, 1.65);
+    viewer.camera.setView({
+      destination: seedPosition,
+      orientation: { heading: Cesium.Math.toRadians(seedBearing), pitch: Cesium.Math.toRadians(-12.5), roll: 0 },
     });
     hasInitialCameraRef.current = true;
   }
@@ -886,11 +953,11 @@ function addRouteLine(Cesium: CesiumLike, viewer: CesiumLike, coords: RouteCoord
   viewer.entities.add({
     polyline: {
       positions: coords.map((c) => Cesium.Cartesian3.fromDegrees(c.lng, c.lat, 0.45)),
-      width: 7,
+      width: 4.2,
       clampToGround: true,
       material: new Cesium.PolylineGlowMaterialProperty({
-        glowPower: 0.16,
-        color: Cesium.Color.fromCssColorString('#20F28A'),
+        glowPower: 0.035,
+        color: Cesium.Color.fromCssColorString('#45bd83'),
       }),
     },
   });
@@ -917,10 +984,10 @@ function addRoadCorridor(Cesium: CesiumLike, coords: RouteCoord[], primitives: a
         polygonHierarchy: new Cesium.PolygonHierarchy(Cesium.Cartesian3.fromDegreesArray([
           left.lng, left.lat, right.lng, right.lat, right2.lng, right2.lat, left2.lng, left2.lat,
         ])),
-        height: -0.03,
+        height: 0.10,
         vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT,
       }),
-      attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#79ad61').withAlpha(0.95)) },
+      attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#587a4e').withAlpha(0.82)) },
     }));
 
     const roadLeft = destinationPoint(a, (bearing + 90) % 360, 5.4);
@@ -932,17 +999,19 @@ function addRoadCorridor(Cesium: CesiumLike, coords: RouteCoord[], primitives: a
         polygonHierarchy: new Cesium.PolygonHierarchy(Cesium.Cartesian3.fromDegreesArray([
           roadLeft.lng, roadLeft.lat, roadRight.lng, roadRight.lat, roadRight2.lng, roadRight2.lat, roadLeft2.lng, roadLeft2.lat,
         ])),
-        height: 0.01,
+        height: 0.36,
         vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT,
       }),
-      attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#30363c')) },
+      attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#30343a')) },
     }));
 
-    const centerA = Cesium.Cartesian3.fromDegrees(a.lng, a.lat, 0.16);
-    const centerB = Cesium.Cartesian3.fromDegrees(b.lng, b.lat, 0.16);
+    // A small positive lift is deliberate: sub-decimeter polygons at a
+    // street-level camera suffer depth-buffer precision loss against the globe.
+    const centerA = Cesium.Cartesian3.fromDegrees(a.lng, a.lat, 0.52);
+    const centerB = Cesium.Cartesian3.fromDegrees(b.lng, b.lat, 0.52);
     laneInstances.push(new Cesium.GeometryInstance({
       geometry: new Cesium.PolylineGeometry({ positions: [centerA, centerB], width: 1.45, vertexFormat: Cesium.PolylineMaterialAppearance.VERTEX_FORMAT }),
-      attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.WHITE.withAlpha(0.8)) },
+      attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.WHITE.withAlpha(0.48)) },
     }));
 
     if (i % (stride * 2) === 0) {
@@ -951,11 +1020,11 @@ function addRoadCorridor(Cesium: CesiumLike, coords: RouteCoord[], primitives: a
         const edgeB = destinationPoint(b, (bearing + (side === 1 ? 90 : 270)) % 360, 4.95);
         edgeInstances.push(new Cesium.GeometryInstance({
           geometry: new Cesium.PolylineGeometry({
-            positions: [Cesium.Cartesian3.fromDegrees(edgeA.lng, edgeA.lat, 0.18), Cesium.Cartesian3.fromDegrees(edgeB.lng, edgeB.lat, 0.18)],
+            positions: [Cesium.Cartesian3.fromDegrees(edgeA.lng, edgeA.lat, 0.55), Cesium.Cartesian3.fromDegrees(edgeB.lng, edgeB.lat, 0.55)],
             width: 1.1,
             vertexFormat: Cesium.PolylineMaterialAppearance.VERTEX_FORMAT,
           }),
-          attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#f3d35d').withAlpha(0.86)) },
+          attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.WHITE.withAlpha(0.62)) },
         }));
       }
     }
@@ -1021,18 +1090,18 @@ function addRouteAheadContinuity(
 
   const positions = polygon.map((point, index) => {
     const t = index / Math.max(1, polygon.length - 1);
-    return Cesium.Cartesian3.fromDegrees(point.lng, point.lat, 0.16 + t * 0.04);
+    return Cesium.Cartesian3.fromDegrees(point.lng, point.lat, 0.58 + t * 0.04);
   });
   primitives.add(new Cesium.Primitive({
     geometryInstances: new Cesium.GeometryInstance({
       geometry: new Cesium.PolygonGeometry({
         polygonHierarchy: new Cesium.PolygonHierarchy(positions),
-        height: 0.16,
+        height: 0.62,
         vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT,
       }),
       attributes: {
         color: Cesium.ColorGeometryInstanceAttribute.fromColor(
-          Cesium.Color.fromCssColorString('#2d7ff9').withAlpha(choreographedPlan.emphasis),
+          Cesium.Color.fromCssColorString('#3fd08a').withAlpha(Math.min(0.42, choreographedPlan.emphasis * 0.58)),
         ),
       },
     }),
@@ -1097,17 +1166,17 @@ function addDriverFirstRoadGeometry(
     left.push(destinationPoint(point, (bearing + 90) % 360, laneCenterOffsetMeters(laneIndex, plan.laneCount, roadWidth) - halfLane));
     right.push(destinationPoint(point, (bearing + 90) % 360, laneCenterOffsetMeters(laneIndex, plan.laneCount, roadWidth) + halfLane));
   }
-  for (const point of left) surfacePositions.push(Cesium.Cartesian3.fromDegrees(point.lng, point.lat, 0.20));
-  for (let i = right.length - 1; i >= 0; i -= 1) surfacePositions.push(Cesium.Cartesian3.fromDegrees(right[i].lng, right[i].lat, 0.20));
+  for (const point of left) surfacePositions.push(Cesium.Cartesian3.fromDegrees(point.lng, point.lat, 0.60));
+  for (let i = right.length - 1; i >= 0; i -= 1) surfacePositions.push(Cesium.Cartesian3.fromDegrees(right[i].lng, right[i].lat, 0.60));
   if (surfacePositions.length >= 4) {
     primitives.add(new Cesium.Primitive({
       geometryInstances: new Cesium.GeometryInstance({
         geometry: new Cesium.PolygonGeometry({
           polygonHierarchy: new Cesium.PolygonHierarchy(surfacePositions),
-          height: 0.20,
+          height: 0.60,
           vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT,
         }),
-        attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#2d7ff9').withAlpha(0.06 + (guidanceAuthority.level === 'lane' ? composition.guidanceAlpha * recovery.guidanceAlpha * guidanceAuthority.lane * 0.18 : guidanceAuthority.continuity * 0.08))) },
+        attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#55c98b').withAlpha(0.025 + (guidanceAuthority.level === 'lane' ? composition.guidanceAlpha * recovery.guidanceAlpha * guidanceAuthority.lane * 0.09 : guidanceAuthority.continuity * 0.04))) },
       }),
       appearance: new Cesium.PerInstanceColorAppearance({ flat: true, translucent: true, closed: false }),
       asynchronous: true,
@@ -1124,11 +1193,11 @@ function addDriverFirstRoadGeometry(
     .sort((a, b) => b.confidence - a.confidence)[0]
     ?? plan.connectorTopology.connectors.filter((candidate) => candidate.points.length >= 2).sort((a, b) => b.confidence - a.confidence)[0];
   if (connector) {
-    const positions = connector.points.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0.34));
+    const positions = connector.points.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0.68));
     primitives.add(new Cesium.Primitive({
       geometryInstances: new Cesium.GeometryInstance({
         geometry: new Cesium.PolylineGeometry({ positions, width: laneExecution?.phase === 'changing' ? 4.8 : 4.2, vertexFormat: Cesium.PolylineColorAppearance.VERTEX_FORMAT }),
-        attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#50d8ff').withAlpha(0.18 + confidence.overall * composition.branchAlpha * guidanceAuthority.branch * 0.72)) },
+        attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#7ad7b0').withAlpha(0.08 + confidence.overall * composition.branchAlpha * guidanceAuthority.branch * 0.38)) },
       }),
       appearance: new Cesium.PolylineColorAppearance({ translucent: true }),
       asynchronous: true,
@@ -1163,11 +1232,11 @@ function addDriverFirstRoadGeometry(
       const right = destinationPoint(a, (bearing - 90 + 360) % 360, roadWidthCue / 2);
       const endLeft = destinationPoint(b, (bearing + 90) % 360, roadWidthCue / 2);
       const endRight = destinationPoint(b, (bearing - 90 + 360) % 360, roadWidthCue / 2);
-      const positions = [left, right, endRight, endLeft].map((point) => Cesium.Cartesian3.fromDegrees(point.lng, point.lat, 0.24));
+      const positions = [left, right, endRight, endLeft].map((point) => Cesium.Cartesian3.fromDegrees(point.lng, point.lat, 0.70));
       primitives.add(new Cesium.Primitive({
         geometryInstances: new Cesium.GeometryInstance({
-          geometry: new Cesium.PolygonGeometry({ polygonHierarchy: new Cesium.PolygonHierarchy(positions), height: 0.24, vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT }),
-          attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#2d7ff9').withAlpha(alpha)) },
+          geometry: new Cesium.PolygonGeometry({ polygonHierarchy: new Cesium.PolygonHierarchy(positions), height: 0.70, vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT }),
+          attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#55c98b').withAlpha(alpha * 0.55)) },
         }),
         appearance: new Cesium.PerInstanceColorAppearance({ flat: true, translucent: true, closed: false }),
         asynchronous: true,
@@ -1207,7 +1276,7 @@ function addDriverFirstRoadGeometry(
       primitives.add(new Cesium.Primitive({
         geometryInstances: new Cesium.GeometryInstance({
           geometry: new Cesium.PolylineGeometry({ positions, width: selected ? 5.8 : 2.2, vertexFormat: Cesium.PolylineColorAppearance.VERTEX_FORMAT }),
-          attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString(selected ? '#20f0ff' : '#50d8ff').withAlpha(selected ? cuePlan.branchEmphasis * confidence.branchAlpha * guidanceAuthority.branch : 0.06 + confidence.branchAlpha * guidanceAuthority.branch * 0.16)) },
+          attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString(selected ? '#65cfa0' : '#8bb9a4').withAlpha(selected ? cuePlan.branchEmphasis * confidence.branchAlpha * guidanceAuthority.branch * 0.48 : 0.035 + confidence.branchAlpha * guidanceAuthority.branch * 0.08)) },
         }),
         appearance: new Cesium.PolylineColorAppearance({ translucent: true }),
         asynchronous: true,
@@ -1275,12 +1344,12 @@ function addLaneGuidanceGeometry(Cesium: CesiumLike, route: Route3DHighlight, ma
     for (let i = plan.routeStartIndex; i < plan.maneuverIndex && i < coords.length - 1; i += 1) {
       const bearing = bearingDegrees(coords[i], coords[i + 1]);
       const p = sceneLanePoint(coords[i], bearing, index, plan.laneCount, roadWidth);
-      positions.push(Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0.30));
+      positions.push(Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0.64));
     }
     if (positions.length >= 2) {
       laneInstances.push(new Cesium.GeometryInstance({
         geometry: new Cesium.PolylineGeometry({ positions, width: 3.2, vertexFormat: Cesium.PolylineColorAppearance.VERTEX_FORMAT }),
-        attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#50d8ff').withAlpha(0.28 + composition.guidanceAlpha * 0.62)) },
+        attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#74d6a8').withAlpha(0.12 + composition.guidanceAlpha * 0.34)) },
       }));
     }
   });
@@ -1463,7 +1532,7 @@ function addTurnGuidance(
   const total = cumulative[cumulative.length - 1];
   const startedAt = Date.now();
   const pointAlong = (distance: number): RouteCoord => {
-    if (turnPath.length < 2 || total <= 0) return turnPath[0] ?? maneuver.location;
+    if (turnPath.length < 2 || total <= 0) return turnPath[0] ?? { lat: maneuver.location.lat, lng: maneuver.location.lng, alt: 0 };
     const d = Math.max(0, Math.min(total, distance));
     let segment = 1;
     while (segment < cumulative.length && cumulative[segment] < d) segment += 1;
@@ -1573,7 +1642,7 @@ function addOsmContext(Cesium: CesiumLike, viewer: CesiumLike, scene: SceneData,
     const coords = geometry.map((p: any) => [p.lng, p.lat]);
     if (coords[0][0] !== coords[coords.length - 1][0] || coords[0][1] !== coords[coords.length - 1][1]) coords.push(coords[0]);
     const height = buildingLod === 'far' ? Math.max(3, Math.min(45, building.height ?? 8)) : Math.max(3, Math.min(90, building.height ?? 8));
-    const tone = height > 28 ? '#8b9891' : height > 14 ? '#74827b' : '#697872';
+    const tone = height > 28 ? '#7d8782' : height > 14 ? '#87908a' : '#919994';
     const hierarchy = new Cesium.PolygonHierarchy(Cesium.Cartesian3.fromDegreesArray(coords.flat()));
     buildingInstances.push(new Cesium.GeometryInstance({
       geometry: new Cesium.PolygonGeometry({
@@ -1604,23 +1673,23 @@ function addOsmContext(Cesium: CesiumLike, viewer: CesiumLike, scene: SceneData,
     const lanes = Math.max(1, Math.min(6, road.lanes ?? (majorRoad ? 3 : 2)));
     const roadWidth = pedestrianRoad ? 2.5 : Math.min(24, Math.max(5.5, lanes * 3.35));
     const material = pedestrianRoad
-      ? Cesium.Color.fromCssColorString('#9da6a0').withAlpha(0.84 * worldAlpha)
+      ? Cesium.Color.fromCssColorString('#a7aca7').withAlpha(0.72 * worldAlpha)
       : road.bridge
         ? Cesium.Color.fromCssColorString('#3f4a55').withAlpha(0.99 * worldAlpha)
         : road.tunnel
           ? Cesium.Color.fromCssColorString('#24292e').withAlpha(0.99 * worldAlpha)
           : majorRoad
-            ? Cesium.Color.fromCssColorString('#2b3036').withAlpha(0.99 * worldAlpha)
-            : Cesium.Color.fromCssColorString('#34393f').withAlpha(0.97 * worldAlpha);
+            ? Cesium.Color.fromCssColorString('#34383d').withAlpha(0.99 * worldAlpha)
+            : Cesium.Color.fromCssColorString('#3b3f43').withAlpha(0.97 * worldAlpha);
 
-    const positions = geometry.map((p: any) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0.06));
+    const positions = geometry.map((p: any) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, road.bridge ? 1.8 : 0.38));
     if (positions.length >= 2) {
       roadInstances.push(new Cesium.GeometryInstance({
         geometry: new Cesium.CorridorGeometry({
           positions,
           width: roadWidth,
-          height: road.bridge ? 1.8 : 0.06,
-          extrudedHeight: road.bridge ? 1.8 : 0.06,
+          height: road.bridge ? 1.8 : 0.38,
+          extrudedHeight: road.bridge ? 1.8 : 0.38,
           vertexFormat: Cesium.PerInstanceColorAppearance.VERTEX_FORMAT,
         }),
         attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(material) },
@@ -1643,13 +1712,13 @@ function addOsmContext(Cesium: CesiumLike, viewer: CesiumLike, scene: SceneData,
           laneMarkingInstances.push(new Cesium.GeometryInstance({
             geometry: new Cesium.PolylineGeometry({
               positions: [
-                Cesium.Cartesian3.fromDegrees(la.lng, la.lat, 0.18),
-                Cesium.Cartesian3.fromDegrees(lb.lng, lb.lat, 0.18),
+                Cesium.Cartesian3.fromDegrees(la.lng, la.lat, 0.56),
+                Cesium.Cartesian3.fromDegrees(lb.lng, lb.lat, 0.56),
               ],
               width: majorRoad ? 1.15 : 0.9,
               vertexFormat: Cesium.PolylineColorAppearance.VERTEX_FORMAT,
             }),
-            attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.WHITE.withAlpha(0.72 * infrastructureAlpha)) },
+            attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.WHITE.withAlpha(0.44 * infrastructureAlpha)) },
           }));
         }
       }
@@ -1707,10 +1776,10 @@ function addOsmContext(Cesium: CesiumLike, viewer: CesiumLike, scene: SceneData,
     const physical = buildPhysicalLaneTopology(scene.roads, syntheticManeuver, null, scene.restrictions);
     const connectorInstances: any[] = physical.connectors.map((connector) => new Cesium.GeometryInstance({
       geometry: new Cesium.PolylineGeometry({
-        positions: connector.points.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0.24)),
+        positions: connector.points.map((p) => Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0.66)),
         width: 2.8, vertexFormat: Cesium.PolylineColorAppearance.VERTEX_FORMAT,
       }),
-      attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.fromCssColorString('#ffdf6b').withAlpha(connector.confidence)) },
+      attributes: { color: Cesium.ColorGeometryInstanceAttribute.fromColor(Cesium.Color.WHITE.withAlpha(0.20 + connector.confidence * 0.20)) },
     }));
     if (connectorInstances.length) {
       primitives.add(new Cesium.Primitive({
@@ -1803,7 +1872,7 @@ function addOsmContext(Cesium: CesiumLike, viewer: CesiumLike, scene: SceneData,
     for (let stripe = -3; stripe <= 3; stripe += 1) {
       const p = destinationPoint(crossing, 0, stripe * 1.1);
       addEntity({
-        position: Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0.19),
+        position: Cesium.Cartesian3.fromDegrees(p.lng, p.lat, 0.52),
         ellipse: { semiMajorAxis: 0.42, semiMinorAxis: 3.8, material: Cesium.Color.WHITE.withAlpha(0.78) },
       });
     }

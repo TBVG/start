@@ -284,6 +284,131 @@ pub async fn get_live_traffic(
     Ok(Json(ApiResponse::success(reports)))
 }
 
+/// Proxies configured map raster tiles through the Streept backend. This keeps
+/// provider selection out of the browser and gives deployments one controlled
+/// boundary to replace public tiles with first-party/vector infrastructure.
+async fn proxy_raster_tile(
+    state: &AppState,
+    template: &str,
+    z: u8,
+    x: u32,
+    y: u32,
+) -> Result<axum::response::Response, StatusCode> {
+    if z > 22 { return Err(StatusCode::BAD_REQUEST); }
+    let url = template
+        .replace("{z}", &z.to_string())
+        .replace("{x}", &x.to_string())
+        .replace("{y}", &y.to_string());
+    let response = state.http_client.get(url)
+        .timeout(std::time::Duration::from_secs(4))
+        .send().await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if !response.status().is_success() { return Err(StatusCode::BAD_GATEWAY); }
+    let content_type = response.headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("image/png")
+        .to_string();
+    let bytes = response.bytes().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let mut out = axum::response::Response::new(axum::body::Body::from(bytes));
+    out.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        content_type.parse().map_err(|_| StatusCode::BAD_GATEWAY)?,
+    );
+    out.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("public, max-age=86400"),
+    );
+    Ok(out)
+}
+
+/// Proxies configured base-map raster tiles through the Streept backend.
+pub async fn get_map_tile(
+    State(state): State<AppState>,
+    axum::extract::Path((z, x, y)): axum::extract::Path<(u8, u32, u32)>,
+) -> Result<axum::response::Response, StatusCode> {
+    proxy_raster_tile(&state, &state.config.map_tile_url, z, x, y).await
+}
+
+/// Proxies configured satellite/imagery tiles through the same backend boundary.
+pub async fn get_imagery_tile(
+    State(state): State<AppState>,
+    axum::extract::Path((z, x, y)): axum::extract::Path<(u8, u32, u32)>,
+) -> Result<axum::response::Response, StatusCode> {
+    proxy_raster_tile(&state, &state.config.imagery_tile_url, z, x, y).await
+}
+
+/// Optional label layer. Deployments can leave this unconfigured when their
+/// base map already contains labels.
+pub async fn get_map_label_tile(
+    State(state): State<AppState>,
+    axum::extract::Path((z, x, y)): axum::extract::Path<(u8, u32, u32)>,
+) -> Result<axum::response::Response, StatusCode> {
+    let Some(template) = state.config.map_label_tile_url.as_deref() else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    proxy_raster_tile(&state, template, z, x, y).await
+}
+
+// Spatial Data Plane
+
+/// Returns the immutable dataset manifest used by the runtime. The manifest
+/// contains metadata only; large regional artifacts are never streamed
+/// through this endpoint. Clients can use the version to invalidate cached
+/// scene/routing data atomically.
+pub async fn get_spatial_manifest(
+    State(state): State<AppState>,
+) -> Result<Json<ApiResponse<crate::spatial_data::SpatialManifest>>, StatusCode> {
+    Ok(Json(ApiResponse::success((*state.spatial_manifest).clone())))
+}
+
+#[derive(serde::Serialize)]
+pub struct SpatialDataStatus {
+    pub dataset_version: String,
+    pub schema_version: u32,
+    pub manifest_consistent: bool,
+    pub configured_artifacts: usize,
+    pub available_artifacts: usize,
+    pub scene_tiles_ready: bool,
+    pub spatial_graph_ready: bool,
+}
+
+pub async fn get_spatial_data_status(
+    State(state): State<AppState>,
+) -> Result<Json<ApiResponse<SpatialDataStatus>>, StatusCode> {
+    let manifest = &state.spatial_manifest;
+    let available = manifest.available_artifacts();
+    let scene_tiles_ready = manifest.artifacts.iter().any(|a| a.kind == "scene_tiles" && crate::spatial_data::artifact_available(a));
+    let spatial_graph_ready = manifest.artifacts.iter().any(|a| a.kind == "spatial_graph" && crate::spatial_data::artifact_available(a));
+    Ok(Json(ApiResponse::success(SpatialDataStatus {
+        dataset_version: manifest.dataset_version.clone(),
+        schema_version: manifest.schema_version,
+        manifest_consistent: manifest.is_consistent(),
+        configured_artifacts: manifest.artifacts.len(),
+        available_artifacts: available.len(),
+        scene_tiles_ready,
+        spatial_graph_ready,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SpatialGraphTileQuery {
+    pub lat: f64,
+    pub lng: f64,
+    pub zoom: Option<u8>,
+}
+
+pub async fn get_spatial_graph_tile(
+    State(state): State<AppState>,
+    Query(params): Query<SpatialGraphTileQuery>,
+) -> Result<Json<ApiResponse<crate::spatial_graph::SpatialGraphContext>>, StatusCode> {
+    let zoom = params.zoom.unwrap_or(17).clamp(14, 20);
+    let Some(graph) = state.spatial_graph_store.get(params.lat, params.lng, zoom).await else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(ApiResponse::success(graph)))
+}
+
 // Immersive turn-preview scene context
 
 #[derive(Deserialize)]
@@ -316,7 +441,7 @@ pub async fn get_scene_tile(
         })))),
     };
 
-    match state.scene_tiles.get(&id) {
+    match state.scene_tiles.get_async(&id).await {
         Some(scene) => Ok(Json(ApiResponse::success(scene))),
         None => Err(StatusCode::NOT_FOUND),
     }
@@ -361,6 +486,16 @@ pub async fn get_scene_context(
         }
     }
 
+    // Production must be backed by owned/pre-generated scene data. Runtime
+    // Overpass is intentionally a development escape hatch only. This keeps
+    // public OSM infrastructure from becoming part of the production SLA.
+    if !state.config.remote_scene_fallback {
+        return Ok(Json(ApiResponse::error(json!({
+            "error": "scene_data_unavailable",
+            "message": "No pre-generated Streept scene tile is available for this location."
+        }))));
+    }
+
     let query = format!(
         "[out:json][timeout:12];(way[building](around:{r},{lat},{lng});way[\"building:part\"](around:{r},{lat},{lng});way[highway](around:{r},{lat},{lng});relation[restriction](around:{r},{lat},{lng});node[natural=tree](around:{r},{lat},{lng});node[highway=street_lamp](around:{r},{lat},{lng});node[highway=traffic_signals](around:{p},{lat},{lng});node[highway=crossing](around:{p},{lat},{lng});node[highway=stop](around:{p},{lat},{lng}););out body geom;",
         r = radius,
@@ -369,8 +504,10 @@ pub async fn get_scene_context(
         lng = params.lng,
     );
 
-    let response = reqwest::Client::new()
-        .post("https://overpass-api.de/api/interpreter")
+    let overpass_url = std::env::var("OVERPASS_URL")
+        .unwrap_or_else(|_| "https://overpass-api.de/api/interpreter".to_string());
+    let response = state.http_client
+        .post(overpass_url)
         .timeout(std::time::Duration::from_secs(15))
         .header(reqwest::header::USER_AGENT, "Streept/0.1 immersive-navigation")
         .form(&[("data", query.as_str())])
@@ -923,6 +1060,16 @@ pub async fn sweep_stale_parking_occupancy(state: &AppState) -> Result<u64, sqlx
     Ok(result.rows_affected())
 }
 
+
+// Product intelligence / navigation copilot
+pub async fn navigation_product_intelligence(
+    axum::Json(req): axum::Json<crate::navigation::product_intelligence::CopilotRequest>,
+) -> Result<Json<ApiResponse<crate::navigation::product_intelligence::CopilotResponse>>, StatusCode> {
+    // The request contract contains only derived navigation context. Raw GPS,
+    // camera frames and account identifiers are intentionally not accepted.
+    Ok(Json(ApiResponse::success(crate::navigation::product_intelligence::decide(req))))
+}
+
 // Report Handlers
 
 #[derive(Deserialize)]
@@ -1277,6 +1424,15 @@ pub async fn create_report(
         }))));
     }
 
+    let client_report_id = req.client_report_id.as_deref().map(str::trim).filter(|value| {
+        !value.is_empty() && value.len() <= 80 && value.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    });
+    if req.client_report_id.is_some() && client_report_id.is_none() {
+        return Ok(Json(ApiResponse::error(json!({
+            "error": "invalid_client_report_id",
+            "message": "client_report_id must be 1-80 safe ASCII characters."
+        }))));
+    }
     let report_id = Uuid::new_v4().to_string();
     let reporter_id = auth_user.id;
     let expires_at = Utc::now() + Duration::minutes(expires_in as i64);
@@ -1287,8 +1443,9 @@ pub async fn create_report(
     });
 
     let query = r#"
-        INSERT INTO reports (id, type, location, photo_url, reported_at, expires_at, reporter_id)
-        VALUES ($1, $2, ST_SetSRID(ST_MakePoint($4, $3), 4326), $5, NOW(), $6, $7)
+        INSERT INTO reports (id, type, location, photo_url, reported_at, expires_at, reporter_id, client_report_id)
+        VALUES ($1, $2, ST_SetSRID(ST_MakePoint($4, $3), 4326), $5, NOW(), $6, $7, $8)
+        ON CONFLICT (client_report_id) DO UPDATE SET client_report_id = EXCLUDED.client_report_id
         RETURNING id, type, ST_Y(location::geometry) as lat, ST_X(location::geometry) as lng, photo_url, reported_at, expires_at, reporter_id, confirmations, dismissals
     "#;
 
@@ -1300,6 +1457,7 @@ pub async fn create_report(
         .bind(&req.photo_url)
         .bind(expires_at)
         .bind(&reporter_id)
+        .bind(client_report_id)
         .fetch_one(state.db.pool())
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1983,8 +2141,14 @@ pub async fn navigation_decision(
 
 pub async fn navigation_session_start(
     State(state): State<AppState>,
-    Json(request): Json<crate::navigation::runtime::NavigationSessionStart>,
+    Json(mut request): Json<crate::navigation::runtime::NavigationSessionStart>,
 ) -> Result<Json<ApiResponse<crate::navigation::runtime::NavigationSessionResponse>>, StatusCode> {
+    if request.spatial_graph.is_none() {
+        let anchor = request.route.as_ref().and_then(|route| route.segments.first()).and_then(|segment| segment.coords.first()).map(|point| crate::models::Location { lat: point.lat, lng: point.lng });
+        if let Some(anchor) = anchor {
+            request.spatial_graph = state.spatial_graph_store.get(anchor.lat, anchor.lng, 17).await;
+        }
+    }
     let session_id = uuid::Uuid::new_v4().to_string();
     let session = crate::navigation::runtime::NavigationSession::new(request);
     let mut sessions = state.navigation_sessions.write().await;
@@ -1995,11 +2159,29 @@ pub async fn navigation_session_start(
     Ok(Json(ApiResponse::success(crate::navigation::runtime::NavigationSessionResponse { session_id })))
 }
 
+pub async fn navigation_session_stop(
+    State(state): State<AppState>,
+    axum::extract::Path(session_id): axum::extract::Path<String>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, StatusCode> {
+    let mut sessions = state.navigation_sessions.write().await;
+    if sessions.remove(&session_id).is_none() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(ApiResponse::success(serde_json::json!({"stopped": true}))))
+}
+
+
 pub async fn navigation_session_context(
     State(state): State<AppState>,
     axum::extract::Path(session_id): axum::extract::Path<String>,
-    Json(update): Json<crate::navigation::runtime::NavigationSessionContextUpdate>,
+    Json(mut update): Json<crate::navigation::runtime::NavigationSessionContextUpdate>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, StatusCode> {
+    if update.spatial_graph.is_none() {
+        let anchor = update.route.as_ref().and_then(|route| route.segments.first()).and_then(|segment| segment.coords.first()).map(|point| crate::models::Location { lat: point.lat, lng: point.lng });
+        if let Some(anchor) = anchor {
+            update.spatial_graph = state.spatial_graph_store.get(anchor.lat, anchor.lng, 17).await;
+        }
+    }
     let session_handle = {
         let sessions = state.navigation_sessions.read().await;
         let Some((created, session)) = sessions.get(&session_id) else {
@@ -2068,6 +2250,12 @@ pub async fn get_route(
         || from.lat.abs() > 90.0 || to.lat.abs() > 90.0 || from.lng.abs() > 180.0 || to.lng.abs() > 180.0 {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // Keep public route requests bounded. Regional/continental routing should
+    // be handled by a future multi-region provider rather than allowing one
+    // request to monopolize a routing worker.
+    if from.distance_meters(&to) > 5_000_000.0 {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
 
     let cache_key = format!("{:.5},{:.5}:{:.5},{:.5}", from.lat, from.lng, to.lat, to.lng);
     {
@@ -2083,24 +2271,54 @@ pub async fn get_route(
         "/route/v1/driving/{},{};{},{}?overview=full&geometries=geojson&steps=true&alternatives=2",
         from.lng, from.lat, to.lng, to.lat
     );
-    let providers = std::iter::once(state.config.osrm_url.trim_end_matches('/').to_string())
-        .chain(state.config.routing_fallback_url.iter().map(|url| url.trim_end_matches('/').to_string()))
-        .collect::<Vec<_>>();
-    let mut parsed_routes = None;
+    let providers = crate::providers::ordered_endpoints(
+        &state.config.osrm_url,
+        state.config.routing_fallback_url.as_deref(),
+    );
+    // Ask configured providers concurrently. Sequential requests meant a slow
+    // primary could consume nearly the whole browser deadline before the
+    // fallback even started. The first provider returning usable route geometry
+    // wins; failures are logged with provider context for actionable diagnosis.
+    let mut attempts = futures::stream::FuturesUnordered::new();
     for provider in providers {
         let url = format!("{}{}", provider, route_path);
-        match state.http_client.get(&url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
-                Ok(json) => if let Some(parsed) = parse_osrm_response(&json) {
-                    parsed_routes = Some(parsed);
-                    break;
-                } else {
-                    tracing::warn!(provider = %provider, "routing provider returned no usable route geometry");
+        let client = state.http_client.clone();
+        attempts.push(async move {
+            let result = client
+                .get(&url)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await;
+            match result {
+                Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
+                    Ok(json) => match parse_osrm_response(&json) {
+                        Some(routes) => Some(routes),
+                        None => {
+                            tracing::warn!(provider = %provider, "routing provider returned no usable route geometry");
+                            None
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(provider = %provider, error = %err, "routing provider returned invalid JSON");
+                        None
+                    }
                 },
-                Err(err) => tracing::warn!(provider = %provider, error = %err, "routing provider returned invalid JSON"),
-            },
-            Ok(resp) => tracing::warn!(provider = %provider, status = %resp.status(), "routing provider request failed"),
-            Err(err) => tracing::warn!(provider = %provider, error = %err, "routing provider request failed"),
+                Ok(resp) => {
+                    tracing::warn!(provider = %provider, status = %resp.status(), "routing provider request failed");
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(provider = %provider, error = %err, "routing provider request failed");
+                    None
+                }
+            }
+        });
+    }
+    let mut parsed_routes = None;
+    while let Some(result) = futures::StreamExt::next(&mut attempts).await {
+        if result.is_some() {
+            parsed_routes = result;
+            break;
         }
     }
     let routes = match parsed_routes {
@@ -2182,13 +2400,25 @@ fn parse_osrm_response(json: &serde_json::Value) -> Option<Vec<Route3DHighlight>
         return None;
     }
 
-    let parsed: Vec<Route3DHighlight> = route_jsons.iter().filter_map(parse_single_osrm_route).collect();
+    // Keep only complete, navigable routes. A provider can return HTTP 200 with
+    // an OSRM error payload or malformed/empty geometry; neither is a route.
+    let parsed: Vec<Route3DHighlight> = route_jsons
+        .iter()
+        .filter_map(parse_single_osrm_route)
+        .filter(|route| {
+            route.segments.first().is_some_and(|segment| {
+                segment.coords.len() >= 2
+                    && segment.coords.iter().all(|c| {
+                        c.lat.is_finite()
+                            && c.lng.is_finite()
+                            && (-90.0..=90.0).contains(&c.lat)
+                            && (-180.0..=180.0).contains(&c.lng)
+                    })
+            })
+        })
+        .collect();
 
-    if parsed.is_empty() {
-        None
-    } else {
-        Some(parsed)
-    }
+    (!parsed.is_empty()).then_some(parsed)
 }
 
 fn parse_single_osrm_route(route_json: &serde_json::Value) -> Option<Route3DHighlight> {
@@ -2204,12 +2434,26 @@ fn parse_single_osrm_route(route_json: &serde_json::Value) -> Option<Route3DHigh
         })
         .collect();
 
-    if coords.is_empty() {
+    // Do not silently accept a partially parsed line: dropping invalid points can
+    // produce a disconnected or misleading route. Require at least two valid points.
+    if coords.len() < 2 || coordinates.len() != coords.len() {
+        return None;
+    }
+    if coords.iter().any(|c| {
+        !c.lat.is_finite() || !c.lng.is_finite()
+            || !(-90.0..=90.0).contains(&c.lat)
+            || !(-180.0..=180.0).contains(&c.lng)
+    }) {
         return None;
     }
 
-    let duration_seconds = route_json.get("duration").and_then(|v| v.as_f64());
-    let distance_meters = route_json.get("distance").and_then(|v| v.as_f64());
+    let duration_seconds = route_json.get("duration").and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    let distance_meters = route_json.get("distance").and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    if duration_seconds.is_none() || distance_meters.is_none() {
+        return None;
+    }
 
     let mut maneuvers = Vec::new();
     if let Some(legs) = route_json.get("legs").and_then(|l| l.as_array()) {
@@ -2276,3 +2520,55 @@ fn parse_single_osrm_route(route_json: &serde_json::Value) -> Option<Route3DHigh
     })
 }
 
+
+
+#[cfg(test)]
+mod osrm_route_parser_tests {
+    use super::parse_osrm_response;
+    use serde_json::json;
+
+    fn valid_route() -> serde_json::Value {
+        json!({
+            "code": "Ok",
+            "routes": [{
+                "geometry": {"type": "LineString", "coordinates": [[79.0882, 21.1458], [79.09, 21.153]]},
+                "duration": 194.0,
+                "distance": 1993.7,
+                "legs": [{"steps": []}]
+            }]
+        })
+    }
+
+    #[test]
+    fn parses_a_valid_osrm_route() {
+        let parsed = parse_osrm_response(&valid_route()).expect("route should parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].segments[0].coords.len(), 2);
+    }
+
+    #[test]
+    fn rejects_provider_error_payloads() {
+        assert!(parse_osrm_response(&json!({"code": "NoRoute", "routes": []})).is_none());
+    }
+
+    #[test]
+    fn rejects_geometry_with_only_one_point() {
+        let mut route = valid_route();
+        route["routes"][0]["geometry"]["coordinates"] = json!([[79.0882, 21.1458]]);
+        assert!(parse_osrm_response(&route).is_none());
+    }
+
+    #[test]
+    fn rejects_out_of_range_coordinates() {
+        let mut route = valid_route();
+        route["routes"][0]["geometry"]["coordinates"] = json!([[181.0, 21.0], [79.0, 22.0]]);
+        assert!(parse_osrm_response(&route).is_none());
+    }
+
+    #[test]
+    fn rejects_missing_distance_or_duration() {
+        let mut route = valid_route();
+        route["routes"][0].as_object_mut().unwrap().remove("duration");
+        assert!(parse_osrm_response(&route).is_none());
+    }
+}

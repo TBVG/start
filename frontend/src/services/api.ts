@@ -1,5 +1,4 @@
 import axios from 'axios';
-import { getLaneRecommendations } from '../navigation/laneIntelligence';
 import { Location, Route3DHighlight, ParkingLot, ParkedCar, Report, Billboard, GeocodeResult, SceneContext, TrafficVehicle } from '../types';
 import { readStoredRoute, writeStoredRoute, readStoredScene, writeStoredScene, readOfflineTrip, writeOfflineTrip } from '../navigation/offlineStore';
 import { SceneBubbleCache, sceneCacheKey, expandScenePrefetchLocations } from '../navigation/sceneStreaming';
@@ -62,6 +61,12 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+
+export const getNavigationProductIntelligence = async (payload: unknown): Promise<import('../navigation/productIntelligence').ProductIntelligenceResponse> => {
+  const response = await api.post('/navigation/product-intelligence', payload, { timeout: 1800 });
+  if (response.data?.success && response.data?.data) return response.data.data;
+  throw new Error(response.data?.error?.message || 'Navigation intelligence unavailable');
+};
 
 export const getParking = async (destination: Location): Promise<ParkingLot[]> => {
   const response = await api.get(`/parking?destination=${destination.lat},${destination.lng}`);
@@ -131,13 +136,15 @@ export const createReport = async (
   type: string,
   location: Location,
   photoUrl?: string,
-  expiresInMinutes?: number
+  expiresInMinutes?: number,
+  clientReportId?: string
 ): Promise<Report> => {
   const response = await api.post('/reports', {
     type,
     location,
     photo_url: photoUrl,
     expires_in_minutes: expiresInMinutes,
+    client_report_id: clientReportId,
   });
   if (response.data.success) {
     return response.data.data;
@@ -169,112 +176,6 @@ export const getBillboards = async (location: Location, radius: number = 1000): 
   throw new Error(response.data.error?.message || 'Failed to get billboards');
 };
 
-export const purchaseBillboard = async (
-  billboardId: string,
-  adImageUrl: string,
-  adTargetUrl: string,
-  displayStart: string,
-  displayEnd: string
-): Promise<{ success: boolean; data?: Billboard; error?: { error: string; message: string } }> => {
-  const response = await api.post(`/billboards/${billboardId}/purchase`, {
-    billboard_id: billboardId,
-    ad_image_url: adImageUrl,
-    ad_target_url: adTargetUrl,
-    display_start: displayStart,
-    display_end: displayEnd,
-  });
-  return response.data;
-};
-
-export const clickBillboard = async (billboardId: string): Promise<number | null> => {
-  const response = await api.post(`/billboards/${billboardId}/click`);
-  return response.data.success ? response.data.data : null;
-};
-
-type OsrmRouteResponse = {
-  code?: string;
-  message?: string;
-  routes?: Array<{
-    geometry?: { coordinates?: number[][] };
-    duration?: number;
-    distance?: number;
-    legs?: Array<{
-      steps?: Array<{
-        name?: string;
-        maneuver?: {
-          type?: string;
-          modifier?: string;
-          location?: number[];
-          bearing_before?: number;
-        };
-        intersections?: Array<{
-          lanes?: Array<{ indications?: string[]; valid?: boolean }>;
-          driving_side?: 'left' | 'right';
-        }>;
-      }>;
-    }>;
-  }>;
-};
-
-const isComplexManeuver = (type: string, modifier?: string): boolean => {
-  if (!['turn', 'roundabout', 'rotary', 'merge', 'fork', 'end of road', 'on ramp', 'off ramp'].includes(type)) return false;
-  return !(type === 'turn' && modifier === 'straight');
-};
-
-const parseOsrmRoutes = (payload: OsrmRouteResponse): Route3DHighlight[] => {
-  if (payload.code !== 'Ok' || !payload.routes?.length) return [];
-
-  return payload.routes.flatMap((route) => {
-    const coordinates = route.geometry?.coordinates || [];
-    const coords = coordinates.flatMap((c) => {
-      if (c.length < 2 || !Number.isFinite(c[0]) || !Number.isFinite(c[1])) return [];
-      return [{ lat: c[1], lng: c[0], alt: 0 }];
-    });
-    if (!coords.length) return [];
-
-    const maneuvers = (route.legs || []).flatMap((leg) => (leg.steps || []).flatMap((step) => {
-      const m = step.maneuver;
-      if (!m?.location || m.location.length < 2) return [];
-      const type = m.type || '';
-      const modifier = m.modifier || null;
-      const intersections = step.intersections || [];
-      const last = intersections[intersections.length - 1];
-      const lanes = last?.lanes?.length
-        ? last.lanes.map((lane) => ({ indications: lane.indications || [], valid: lane.valid === true }))
-        : undefined;
-      const road = step.name?.trim();
-      const instruction = road ? `${type || 'Continue'} onto ${road}` : (type || 'Continue');
-      const maneuver = {
-        type,
-        modifier,
-        location: { lat: m.location[1], lng: m.location[0] },
-        bearing_before: Number.isFinite(m.bearing_before) ? (m.bearing_before as number) : 0,
-        instruction,
-        is_complex: isComplexManeuver(type, modifier || undefined),
-        lanes,
-      };
-      const rankedLanes = lanes ? getLaneRecommendations(maneuver).map((lane) => ({
-        ...maneuver.lanes![lane.laneIndex],
-        recommended: lane.preferred,
-        confidence: lane.score,
-      })) : undefined;
-      return [{ ...maneuver, lanes: rankedLanes }];
-    }));
-
-    return [{
-      provider: 'osrm',
-      segments: [{
-        coords,
-        is_highlighted: true,
-        color: '#2D7FF9',
-        lane_index: null,
-      }],
-      maneuvers,
-      duration_seconds: typeof route.duration === 'number' ? route.duration : null,
-      distance_meters: typeof route.distance === 'number' ? route.distance : null,
-    }];
-  });
-};
 
 const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
 
@@ -291,15 +192,6 @@ async function getWithRetry<T>(request: () => Promise<{ data: T }>, attempts = 2
   }
   throw lastError instanceof Error ? lastError : new Error('Network request failed');
 }
-
-const getRouteDirectFromOsrm = async (from: Location, to: Location): Promise<Route3DHighlight[]> => {
-  // Browser fallback: this keeps trip planning functional even when the
-  // optional Streept backend is unavailable. OSRM documents this route shape
-  // and supports GeoJSON geometry + turn steps over its HTTP API.
-  const url = `https://router.project-osrm.org/route/v1/driving/${encodeURIComponent(`${from.lng},${from.lat};${to.lng},${to.lat}`)}?overview=full&geometries=geojson&steps=true&alternatives=2`;
-  const data = await getWithRetry<OsrmRouteResponse>(() => axios.get<OsrmRouteResponse>(url, { timeout: 9000 }), 2);
-  return parseOsrmRoutes(data);
-};
 
 const ROUTE_CACHE_KEY = 'streept_route_cache_v3';
 const ROUTE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -354,23 +246,6 @@ const writeRouteCache = (key: string, routes: Route3DHighlight[]): void => {
   }
 };
 
-const rankRoutes = (routes: Route3DHighlight[]): Route3DHighlight[] => {
-  return [...routes].sort((a, b) => {
-    const timeA = a.duration_seconds ?? Number.POSITIVE_INFINITY;
-    const timeB = b.duration_seconds ?? Number.POSITIVE_INFINITY;
-    const distanceA = a.distance_meters ?? Number.POSITIVE_INFINITY;
-    const distanceB = b.distance_meters ?? Number.POSITIVE_INFINITY;
-    const maneuversA = a.maneuvers.length;
-    const maneuversB = b.maneuvers.length;
-    const complexityA = a.maneuvers.filter((m) => m.is_complex).length;
-    const complexityB = b.maneuvers.filter((m) => m.is_complex).length;
-    const scoreA = timeA + distanceA * 0.045 + maneuversA * 5 + complexityA * 8;
-    const scoreB = timeB + distanceB * 0.045 + maneuversB * 5 + complexityB * 8;
-    return scoreA - scoreB;
-  });
-};
-
-
 const readNearestCachedRoute = (from: Location, to: Location): Route3DHighlight[] | null => {
   try {
     const raw = localStorage.getItem(ROUTE_CACHE_KEY);
@@ -416,19 +291,93 @@ export const prepareOfflineTrip = async (from: Location, to: Location): Promise<
     .map((maneuver) => maneuver.location)
     .slice(0, 18);
   const scenes: Record<string, SceneContext> = {};
-  for (const location of sceneLocations) {
-    try {
-      const scene = await getSceneContext(location);
-      scenes[sceneCacheKey(location, 220)] = scene;
-    } catch {
-      // Offline preparation is best-effort; the route itself remains useful.
+  // Prepare scenes with bounded parallelism instead of serially waiting on up to
+  // 18 network round-trips. Offline prep remains best-effort and never blocks
+  // navigation itself; the route is persisted even when scene tiles are absent.
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < sceneLocations.length) {
+      const location = sceneLocations[cursor++];
+      try {
+        const scene = await getSceneContext(location);
+        scenes[sceneCacheKey(location, 220)] = scene;
+      } catch {
+        // Missing one scene must not prevent caching the rest of the trip.
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, sceneLocations.length) }, worker));
   await writeOfflineTrip(from, to, routes, scenes);
 };
 
 export const readPreparedOfflineTrip = async (from: Location, to: Location) =>
   readOfflineTrip(from, to, 24 * 60 * 60 * 1000);
+
+/**
+ * Browser-side emergency route path. Some local Docker setups can serve the UI
+ * while the backend container cannot reach public routing services (DNS, TLS,
+ * firewall, or provider outage). Try the same OSRM-compatible providers from the
+ * browser before declaring the trip unavailable. This remains real provider
+ * geometry; it never fabricates a straight-line driving route.
+ */
+const getDirectProviderRoute = async (from: Location, to: Location): Promise<Route3DHighlight[]> => {
+  const path = `/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson&steps=true&alternatives=1`;
+  const providers = [
+    'https://router.project-osrm.org',
+    'https://routing.openstreetmap.de/routed-car',
+  ];
+  const attempts = providers.map(async (provider) => {
+    const response = await axios.get(`${provider}${path}`, {
+      timeout: 9000,
+      headers: { Accept: 'application/json' },
+    });
+    const payload = response.data;
+    if (payload?.code !== 'Ok' || !Array.isArray(payload.routes)) {
+      throw new Error(`Routing provider ${provider} returned no route (${String(payload?.code ?? 'invalid response')}).`);
+    }
+    const routes: Route3DHighlight[] = payload.routes.map((route: any): Route3DHighlight | null => {
+      const coordinates = route?.geometry?.coordinates;
+      if (!Array.isArray(coordinates) || coordinates.length < 2) return null;
+      const coords = coordinates.map((point: unknown) => {
+        if (!Array.isArray(point) || !Number.isFinite(point[0]) || !Number.isFinite(point[1])) return null;
+        return { lng: Number(point[0]), lat: Number(point[1]), alt: 0 };
+      });
+      const validCoords = coords.filter((point): point is { lng: number; lat: number; alt: number } => point !== null);
+      if (validCoords.length !== coords.length || validCoords.length < 2) return null;
+      const maneuvers = (Array.isArray(route.legs) ? route.legs : []).flatMap((leg: any) =>
+        (Array.isArray(leg?.steps) ? leg.steps : []).flatMap((step: any) => {
+          const m = step?.maneuver;
+          if (!Array.isArray(m?.location) || !Number.isFinite(m.location[0]) || !Number.isFinite(m.location[1])) return [];
+          const type = typeof m.type === 'string' ? m.type : 'continue';
+          const modifier = typeof m.modifier === 'string' ? m.modifier : null;
+          const road = typeof step.name === 'string' && step.name.trim() ? ` onto ${step.name}` : '';
+          return [{
+            type,
+            modifier,
+            location: { lng: Number(m.location[0]), lat: Number(m.location[1]) },
+            bearing_before: Number.isFinite(m.bearing_before) ? Number(m.bearing_before) : 0,
+            instruction: `${type}${modifier ? ` ${modifier}` : ''}${road}`,
+            is_complex: /roundabout|fork|merge|uturn|rotary|motorway/i.test(`${type} ${modifier ?? ''}`),
+          }];
+        })
+      );
+      return {
+        provider: 'osrm',
+        segments: [{ coords: validCoords, is_highlighted: true, color: '#0000FF', lane_index: null }],
+        maneuvers,
+        duration_seconds: Number.isFinite(route.duration) ? Number(route.duration) : null,
+        distance_meters: Number.isFinite(route.distance) ? Number(route.distance) : null,
+      };
+    }).filter((route: Route3DHighlight | null): route is Route3DHighlight => route !== null);
+    if (!routes.length || !isRealRoutedGeometry(routes[0])) throw new Error(`Routing provider ${provider} returned unusable geometry.`);
+    return routes;
+  });
+  const settled = await Promise.allSettled(attempts);
+  const success = settled.find((result): result is PromiseFulfilledResult<Route3DHighlight[]> => result.status === 'fulfilled');
+  if (success) return success.value;
+  const reasons = settled.map((result) => result.status === 'rejected' ? (result.reason instanceof Error ? result.reason.message : String(result.reason)) : '').filter(Boolean);
+  throw new Error(`Direct routing fallback failed: ${reasons.join(' | ')}`);
+};
 
 export const getRoute = async (from: Location, to: Location): Promise<Route3DHighlight[]> => {
   const key = routeCacheKey(from, to);
@@ -445,9 +394,9 @@ export const getRoute = async (from: Location, to: Location): Promise<Route3DHig
 
   let backendError: unknown = null;
   try {
-    const response = await api.get(`/route?from=${encodeURIComponent(`${from.lat},${from.lng}`)}&to=${encodeURIComponent(`${to.lat},${to.lng}`)}`, { timeout: 12000 });
+    const response = await api.get(`/route?from=${encodeURIComponent(`${from.lat},${from.lng}`)}&to=${encodeURIComponent(`${to.lat},${to.lng}`)}`, { timeout: 25000 });
     if (response.data?.success && Array.isArray(response.data?.data?.routes) && response.data.data.routes.length) {
-      const routes = rankRoutes(filterRealRoutes(response.data.data.routes));
+      const routes = filterRealRoutes(response.data.data.routes);
       if (!routes.length) throw new Error('Routing service returned geometry without a trusted routing provider.');
       writeRouteCache(key, routes);
       void writeStoredRoute(key, from, to, routes);
@@ -458,17 +407,18 @@ export const getRoute = async (from: Location, to: Location): Promise<Route3DHig
     backendError = error;
   }
 
+  // If the backend's upstream requests fail, try routing directly from the
+  // browser. This covers Docker/backend egress failures without changing the
+  // backend contract or pretending a straight line is a drivable route.
   try {
-    const directRoutes = await getRouteDirectFromOsrm(from, to);
-    if (directRoutes.length) {
-      const routes = rankRoutes(filterRealRoutes(directRoutes));
-      if (!routes.length) throw new Error('OSRM returned no trusted route geometry.');
-      writeRouteCache(key, routes);
-      void writeStoredRoute(key, from, to, routes);
-      return routes;
-    }
+    const directRoutes = await getDirectProviderRoute(from, to);
+    writeRouteCache(key, directRoutes);
+    void writeStoredRoute(key, from, to, directRoutes);
+    return directRoutes;
   } catch (directError) {
-    console.error('Direct OSRM fallback failed:', directError);
+    const backendMessage = backendError instanceof Error ? backendError.message : String(backendError ?? 'backend route failed');
+    const directMessage = directError instanceof Error ? directError.message : String(directError);
+    backendError = new Error(`${backendMessage}. Browser fallback: ${directMessage}`);
   }
 
   // Last-resort offline continuity: when both network routing paths are
@@ -564,57 +514,12 @@ export const prefetchSceneContext = (locations: Location[], radius: number = 220
   }
 };
 
-type PhotonSearchResponse = {
-  features?: Array<{
-    geometry?: { coordinates?: number[] };
-    properties?: {
-      name?: string; street?: string; housenumber?: string; postcode?: string;
-      city?: string; district?: string; state?: string; country?: string;
-      osm_key?: string; osm_value?: string; type?: string;
-    };
-  }>;
-};
-
-const searchPhotonDirect = async (query: string, near?: Location): Promise<GeocodeResult[]> => {
-  const params = new URLSearchParams({ q: query, limit: '8', lang: 'en' });
-  if (near) {
-    params.set('lat', String(near.lat));
-    params.set('lon', String(near.lng));
-    params.set('zoom', '10');
-    params.set('location_bias_scale', '0.15');
-  }
-  const data = await getWithRetry<PhotonSearchResponse>(() => axios.get<PhotonSearchResponse>(`https://photon.komoot.io/api?${params.toString()}`, { timeout: 5000 }), 2);
-  return (data.features || []).flatMap((feature: NonNullable<PhotonSearchResponse['features']>[number]) => {
-    const coords = feature.geometry?.coordinates;
-    const p = feature.properties || {};
-    if (!coords || coords.length < 2 || !Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) return [];
-    const primary = p.name || p.street;
-    if (!primary) return [];
-    const parts = [primary];
-    if (p.name && p.housenumber) parts.push(p.housenumber);
-    for (const value of [p.district, p.city, p.state, p.country, p.postcode]) {
-      if (value && !parts.includes(value)) parts.push(value);
-    }
-    return [{ display_name: parts.join(', '), location: { lat: coords[1], lng: coords[0] }, category: p.osm_value || p.osm_key, type: p.type }];
-  });
-};
-
 export const searchPlaces = async (query: string, near?: Location): Promise<GeocodeResult[]> => {
   const params = new URLSearchParams({ q: query });
   if (near) { params.set('lat', String(near.lat)); params.set('lng', String(near.lng)); }
-  try {
-    const response = await api.get(`/geocode?${params.toString()}`);
-    if (response.data.success && response.data.data?.length) return response.data.data;
-    // A backend geocoder can temporarily be unable to reach its public
-    // provider. The browser fallback keeps search usable in that case.
-    return await searchPhotonDirect(query, near);
-  } catch (error) {
-    try {
-      return await searchPhotonDirect(query, near);
-    } catch {
-      throw error;
-    }
-  }
+  const response = await api.get(`/geocode?${params.toString()}`);
+  if (response.data?.success && Array.isArray(response.data.data)) return response.data.data;
+  throw new Error(response.data?.error?.message || 'Search service unavailable');
 };
 
 // Recent destinations — purely client-side (localStorage), no backend

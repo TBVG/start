@@ -288,6 +288,7 @@ async fn create_test_report(state: &AppState, reporter: &AuthUser) -> Report {
             location: Location { lat: 37.7749, lng: -122.4194 },
             photo_url: None,
             expires_in_minutes: Some(30),
+            client_report_id: None,
         }),
     )
     .await
@@ -295,6 +296,25 @@ async fn create_test_report(state: &AppState, reporter: &AuthUser) -> Report {
     .0
     .data
     .expect("report creation should return the created report")
+}
+
+#[sqlx::test]
+async fn retrying_a_queued_report_with_same_client_id_is_idempotent(pool: PgPool) -> sqlx::Result<()> {
+    let state = test_state(pool);
+    let reporter = fake_user("offline-reporter");
+    let create = || Json(CreateReportRequest {
+        report_type: "hazard".to_string(),
+        location: Location { lat: 37.7749, lng: -122.4194 },
+        photo_url: None,
+        expires_in_minutes: Some(30),
+        client_report_id: Some("offline_report_test_001".to_string()),
+    });
+    let first = handlers::create_report(State(state.clone()), AuthUser { id: reporter.id.clone(), is_admin: reporter.is_admin }, create())
+        .await.expect("first report should succeed").0.data.expect("first report data");
+    let second = handlers::create_report(State(state), AuthUser { id: reporter.id, is_admin: reporter.is_admin }, create())
+        .await.expect("retry should succeed").0.data.expect("retry report data");
+    assert_eq!(first.id, second.id, "network retries must not create duplicate community incidents");
+    Ok(())
 }
 
 #[sqlx::test]

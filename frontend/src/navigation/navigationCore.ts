@@ -32,7 +32,7 @@ export function deriveNavigationHealth(
   nowMs = Date.now(),
 ): NavigationHealth {
   const staleMs = gpsLastUpdateMs == null ? null : Math.max(0, nowMs - gpsLastUpdateMs);
-  const gps: NavigationHealth['gps'] = staleMs == null || staleMs > 8000 ? 'lost' : staleMs > 3000 ? 'weak' : 'good';
+  const gps: NavigationHealth['gps'] = staleMs == null || staleMs > 20000 ? 'lost' : staleMs > 5000 ? 'weak' : 'good';
   const confidence = matched?.confidence ?? 0;
   const route = matched?.onRoute ? 'on-route' : confidence >= 0.3 ? 'uncertain' : 'off-route';
   return { gps, route, confidence, staleMs };
@@ -221,7 +221,12 @@ export function getNavigationProgress(
 ): NavigationProgress {
   const projection = projectOntoPolyline(location, routePolyline);
   const destinationDistanceMeters = destination ? haversineDistanceMeters(location, destination) : null;
-  const arrived = destinationDistanceMeters != null && destinationDistanceMeters <= arrivedRadiusMeters;
+  // Never declare arrival merely because the straight-line distance to the
+  // destination is small. A parallel road, service road, or wrong side of a
+  // divided road can otherwise trigger arrival while the driver is still off
+  // the planned route.
+  const onRoute = projection != null && projection.distanceFromLineMeters <= 65;
+  const arrived = onRoute && destinationDistanceMeters != null && destinationDistanceMeters <= arrivedRadiusMeters;
   const distanceRemainingMeters = projection && routeDistanceMeters != null
     ? Math.max(0, routeDistanceMeters - projection.distanceAlongMeters)
     : null;

@@ -1,0 +1,43 @@
+{
+  "schema_version": 2,
+  "dataset_version": "dev-example-1",
+  "generated_at": null,
+  "artifacts": [
+    {
+      "id": "example-scene-z17",
+      "kind": "scene_tiles",
+      "version": "dev-example-1",
+      "region": "example",
+      "path": "/data/spatial/scene-tiles",
+      "sha256": null,
+      "generated_at": null
+    },
+    {
+      "id": "example-spatial-graph",
+      "kind": "spatial_graph",
+      "version": "dev-example-1",
+      "region": "example",
+      "path": "/data/spatial/graph",
+      "sha256": null,
+      "generated_at": null
+    },
+    {
+      "id": "example-graph-tiles",
+      "kind": "spatial_graph_tiles",
+      "version": "dev-example-1",
+      "region": "example",
+      "path": "/data/spatial/graph-tiles",
+      "sha256": null,
+      "generated_at": null
+    },
+    {
+      "id": "example-routing",
+      "kind": "routing",
+      "version": "dev-example-1",
+      "region": "example",
+      "path": "/data/spatial/routing/region.osrm",
+      "sha256": null,
+      "generated_at": null
+    }
+  ]
+}

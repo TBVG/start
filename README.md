@@ -148,6 +148,14 @@ It is **not** presented as full ARKit/ARCore-grade augmented reality. True road-
 
 ---
 
+## 🚀 Production platform direction
+
+The current architecture is being hardened around a controlled **Streept Spatial Data Plane** rather than relying on public services as part of the production SLA. Routing, geocoding and scene-data providers are backend-controlled and replaceable; the browser does not bypass that boundary. Production scene rendering is designed to consume pre-generated Streept scene tiles, while self-hosted regional routing can be supplied through OSRM-compatible infrastructure.
+
+The long-term moat is the Rust **Spatial Intelligence Core**: route state, lane/junction reasoning, hazards, predictive spatial memory, route choice and driver-facing decisions remain independent of the rendering stack.
+
+Current production-platform work includes configurable providers, offline continuity, bounded navigation sessions, rate limits, security headers, readiness/health endpoints, telemetry boundaries, scene lifecycle management and deployment quality gates.
+
 ## 🧩 What makes the project different
 
 Streept is not being built as another thin map wrapper.
@@ -333,3 +341,25 @@ See `CONTRIBUTING.md` for contribution and licensing information.
 ## 📌 In one sentence
 
 **Streept is a web-first navigation platform that combines turn-by-turn routing with lane intelligence, community road knowledge, predictive spatial context, and an automatically triggered first-person 3D view to help drivers understand the road ahead.**
+
+## First-party spatial graph
+
+Streept now treats the road network as a versioned graph rather than a side effect of a routing provider. The controlled ingestion boundary produces normalized roads, topology nodes, lane semantics, junctions, lane connectors, turn restrictions, and deterministic scene shards from local regional source data. Rust can consume the same topology through `SpatialGraphContext`, keeping navigation decisions aligned with the map dataset that generated the visual world. See `SPATIAL_GRAPH_PIPELINE.md` and `scripts/ingest-osm-spatial.py`.
+
+Production deployments require a consistent spatial manifest. The backend exposes `/api/spatial/manifest` for immutable metadata and `/api/spatial/status` for readiness diagnostics.
+
+## Spatial Data Plane
+
+Streept now treats routing, scene tiles, and map imagery as deployment-controlled
+spatial datasets behind backend provider boundaries. See `SPATIAL_DATA_PLANE.md` for
+regional ingestion, immutable dataset versions, and scene-tile deployment.
+
+## Production hardening
+
+Performance, security and product-polish controls are documented in [`PRODUCTION_HARDENING.md`](./PRODUCTION_HARDENING.md). The final launch gate still requires dependency/security review, real-device navigation validation, load/failover testing, provider licensing review and operational rollback planning.
+
+## Spatial Intelligence / Driver Copilot
+
+The navigation plane now exposes a deterministic Rust product-intelligence contract at `/api/navigation/product-intelligence`. It consumes derived navigation context rather than raw GPS coordinates, camera frames, or account identifiers. Navigation safety and lane/junction guidance always outrank parking and spatial commerce.
+
+Camera integration is semantic-only: a future on-device vision worker can provide lane/sign observations through `frontend/src/navigation/cameraFusion.ts` without uploading or retaining camera frames.

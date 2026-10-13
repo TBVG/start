@@ -23,6 +23,7 @@ if ($routes -notmatch '"/navigation/decision"') { throw 'Navigation decision end
 if ($routes -notmatch '"/navigation/session"') { throw 'Navigation session endpoint is not registered.' }
 if ($routes -notmatch '"/navigation/session/:session_id/step"') { throw 'Navigation session step endpoint is not registered.' }
 if ($routes -notmatch '"/navigation/session/:session_id/context"') { throw 'Navigation session context endpoint is not registered.' }
+if ($routes -notmatch '"/navigation/session/:session_id"\s*,\s*axum::routing::delete\(handlers::navigation_session_stop\)') { throw 'Navigation session DELETE endpoint is not registered.' }
 
 $bridge = Join-Path $root 'frontend/src/navigation/rust/navigationEngineApi.ts'
 if (-not (Test-Path $bridge)) { throw 'Missing Rust navigation browser bridge.' }

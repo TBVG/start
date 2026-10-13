@@ -1,20 +1,20 @@
 :root {
-  /* Asphalt-at-night palette — drawn from the road itself, not a generic
-     dark-mode default. Two accents carry distinct meaning: amber is your
-     route, teal is live data from other people (reports, parking). */
-  --asphalt: #18181b;
-  --surface: #232428;
-  --surface-raised: #2b2c31;
-  --surface-line: #38393f;
+  /* Streept brand palette: Wine Ash + Turquoise.
+     Keep traffic semantics separate: red/amber/green still mean hazards,
+     warnings and clear flow; turquoise is the product accent. */
+  --asphalt: #32292F;       /* Wine Ash */
+  --surface: #3C3239;
+  --surface-raised: #493D45;
+  --surface-line: #5B4D55;
 
-  --route-amber: #20f28a;
-  --route-amber-dim: #16b968;
-  --route-blue: #20f28a;
-  --signal-teal: #4adfbd;
-  --alert-red: #e5484d;
+  --route-amber: #99E1D9;   /* Turquoise brand accent */
+  --route-amber-dim: #65BFB5;
+  --route-blue: #99E1D9;
+  --signal-teal: #99E1D9;
+  --alert-red: #E5484D;
 
-  --paper: #edeae3;
-  --paper-dim: #9c988f;
+  --paper: #F7F5F6;
+  --paper-dim: #C9C2C7;
 
   --font-display: 'Barlow', 'Barlow Condensed', sans-serif;
   --font-condensed: 'Barlow Condensed', 'Barlow', sans-serif;
@@ -23,30 +23,27 @@
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-pill: 999px;
-  --shadow-panel: 0 4px 20px rgba(0, 0, 0, 0.45);
+  --shadow-panel: 0 4px 20px rgba(18, 12, 16, 0.42);
 }
 
-/* Daylight variant — same road-marking material world (concrete,
-   lane paint, signage) rendered for daytime instead of night. Token
-   *names* stay the same across themes so every component's CSS (which
-   references var(--asphalt), var(--paper), etc.) re-themes automatically
-   without needing per-component light/dark rules. */
+/* Daylight variant: warm, pale mint surfaces with Wine Ash typography.
+   Keep semantic traffic colors independent from the brand accent. */
 [data-theme='light'] {
-  --asphalt: #f4f2ed;
-  --surface: #ffffff;
-  --surface-raised: #f7f5f0;
-  --surface-line: #e2ded4;
+  --asphalt: #F0F8F5;
+  --surface: #FFFFFF;
+  --surface-raised: #E5F4F0;
+  --surface-line: #C5E3DD;
 
-  --route-amber: #16b968;
-  --route-amber-dim: #0d8d50;
-  --route-blue: #16b968;
-  --signal-teal: #1aa77b;
-  --alert-red: #c93b40;
+  --route-amber: #267F76;
+  --route-amber-dim: #1D665F;
+  --route-blue: #267F76;
+  --signal-teal: #267F76;
+  --alert-red: #C93B40;
 
-  --paper: #201f1c;
-  --paper-dim: #6b675f;
+  --paper: #32292F;
+  --paper-dim: #655861;
 
-  --shadow-panel: 0 4px 16px rgba(0, 0, 0, 0.12);
+  --shadow-panel: 0 4px 16px rgba(50, 41, 47, 0.12);
 }
 
 * {
@@ -384,4 +381,37 @@ button:disabled {
 
 @media (max-width: 600px) {
   .network-banner { top: 8px; }
+}
+
+
+/* Active immersive navigation owns the whole viewport. */
+.App:has(.navigation-view.is-immersive) .legal-notice { display: none; }
+
+
+/* R18 viewport contract: the map owns the viewport; floating panels own their
+   own scrolling. Avoid a 100vh/100dvh mismatch on mobile browser chrome. */
+html, body, #root { width: 100%; height: 100%; min-width: 320px; }
+.App {
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  min-height: 0;
+  overflow: hidden;
+}
+.legal-notice {
+  max-width: min(360px, calc(100vw - 24px));
+  white-space: normal;
+  line-height: 1.25;
+}
+@media (max-width: 600px) {
+  .legal-notice {
+    left: 8px;
+    right: auto;
+    bottom: max(8px, env(safe-area-inset-bottom));
+    max-width: min(250px, calc(100vw - 100px));
+    justify-content: flex-start;
+    border-radius: 12px;
+    font-size: 9px;
+    z-index: 700;
+  }
 }

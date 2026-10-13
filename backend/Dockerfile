@@ -2,38 +2,34 @@ FROM rust:1.98.1-bookworm AS builder
 
 WORKDIR /app
 
-# Install system dependencies
 RUN apt-get update && apt-get install -y \
     pkg-config \
     libssl-dev \
     postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy dependency files
 COPY Cargo.toml ./
-
-# Copy source code
 COPY . .
-
-# Build the application
 RUN cargo build --release
 
 FROM debian:bookworm-slim
 
 WORKDIR /app
 
-# Install runtime dependencies
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     libssl3 \
     wget \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 streept \
+    && useradd --system --uid 10001 --gid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin streept
 
-# Copy the binary from builder
 COPY --from=builder /app/target/release/navigation-backend /app/navigation-backend
 COPY --from=builder /app/migrations /app/migrations
+RUN chown -R 10001:10001 /app
+
+USER 10001:10001
 
 EXPOSE 3001
 
 CMD ["./navigation-backend"]
-

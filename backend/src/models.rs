@@ -90,6 +90,8 @@ pub struct CreateReportRequest {
     pub location: Location,
     pub photo_url: Option<String>,
     pub expires_in_minutes: Option<u64>, // Default to 30 if not provided
+    #[serde(default)]
+    pub client_report_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { MapContainer, TileLayer, Polyline, Marker, Popup } from 'react-leaflet';
 import './NavigationView.css';
 import ImmersiveTurnView from './ImmersiveTurnView';
-import { getRoute, getParking, getParkedCars, getReports, getBillboards, checkinParking, checkoutParking, parkingHeartbeat, createReport, confirmReport, dismissReport, purchaseBillboard, clickBillboard, getWebSocketUrl, searchPlaces, getRecentDestinations, addRecentDestination, prefetchSceneContext, getLiveTraffic, getLiveTrafficVehicles } from '../services/api';
+import { getRoute, getParking, getParkedCars, getReports, getBillboards, checkinParking, checkoutParking, parkingHeartbeat, createReport, confirmReport, dismissReport, getWebSocketUrl, searchPlaces, getRecentDestinations, addRecentDestination, prefetchSceneContext, getLiveTraffic, getLiveTrafficVehicles, getNavigationProductIntelligence } from '../services/api';
 import { Location, Route3DHighlight, ParkingLot, ParkedCar, Report, Billboard, Maneuver, WsEvent, GeocodeResult, SceneContext } from '../types';
 import { haversineDistanceMeters, projectOntoPolyline, bearingDegrees, signedLateralOffset } from '../utils/geo';
 import { Theme } from '../hooks/useTheme';
@@ -16,6 +16,7 @@ import { RustNavigationSession } from '../navigation/rust/navigationSession';
 import { buildNavigationRouteIndex, deriveNavigationHealth, estimateNavigationEta, getNavigationProgress, smoothLocation } from '../navigation/navigationCore';
 import { estimateDeadReckonedLocation, isGpsContinuityGap, continuityAccuracyMeters } from '../navigation/navigationContinuity';
 import { speakNavigationPrompt } from '../navigation/voiceGuidance';
+import { geolocationAvailabilityMessage, geolocationErrorMessage } from '../navigation/geolocationDiagnostics';
 import { buildSpatialNavigationPlan } from '../navigation/spatialNavigationEngine';
 import { laneGuidanceLabel, estimateDriverLane } from '../navigation/laneIntelligence';
 import { buildDestinationLaneTiming } from '../navigation/destinationLaneIntelligence';
@@ -29,6 +30,8 @@ import { clearNavigationSession, readNavigationSession, saveNavigationSession, t
 import { NavigationPhase, NavigationEvent } from '../navigation/navigationState';
 import { NavigationEngine } from '../navigation/navigationEngine';
 import { rankParkingLots } from '../navigation/parkingIntelligence';
+import { buildProductIntelligenceRequest, ProductIntelligenceResponse } from '../navigation/productIntelligence';
+import StreeptCopilotCard from './StreeptCopilotCard';
 import ArOverlay from './ArOverlay';
 import { recordNavigationMetric } from '../navigation/telemetry';
 import { LiveTrafficStream } from '../navigation/liveTrafficStream';
@@ -37,6 +40,7 @@ import { toLaneOccupantObservations } from '../navigation/trafficVehicleAdapter'
 import { getSavedPlaces, isSavedPlace, savePlace, removeSavedPlace, SavedPlace } from '../navigation/savedPlaces';
 import { smartSearch, SEARCH_CATEGORY_PRESETS, SmartSearchResult } from '../navigation/smartSearch';
 import { readOfflineTrip, writeOfflineTrip } from '../navigation/offlineStore';
+import { enqueueOfflineReport, listPendingReports, removePendingReport } from '../navigation/offlineReportQueue';
 import { cacheRouteMapTiles } from '../navigation/offlineMapCache';
 import { analyzeTrip, findTripStops } from '../navigation/tripIntelligenceApi';
 import { TripIntelligenceSummary } from '../navigation/tripIntelligence';
@@ -56,6 +60,8 @@ L.Icon.Default.mergeOptions({
   iconUrl: markerIcon,
   shadowUrl: markerShadow,
 });
+
+const billboardKindFor = (id: string): string => id.includes('digital') ? 'Digital billboard' : id.includes('static') ? 'Static billboard' : id.includes('business') ? 'Nearby business discovery' : 'Roadside billboard';
 
 interface NavigationViewProps {
   currentUserId: string;
@@ -99,6 +105,19 @@ const LANE_INDICATION_ARROW: Record<string, string> = {
   uturn: '↩',
 };
 
+function driverInstruction(maneuver: Maneuver | null | undefined): string {
+  if (!maneuver) return 'Continue on your route';
+  const raw = (maneuver.instruction || '').trim();
+  if (!raw || raw.toLowerCase() === 'depart' || raw.toLowerCase().startsWith('depart ')) return 'Start driving';
+  return raw;
+}
+
+function isSyntheticManeuver(maneuver: Maneuver | null | undefined): boolean {
+  const raw = (maneuver?.instruction || '').trim().toLowerCase();
+  return raw === 'depart' || raw.startsWith('depart ') || raw === 'arrive' || raw.startsWith('arrive ');
+}
+
+
 const REPORT_TYPE_META: Record<string, { label: string; emoji: string }> = {
   cop: { label: 'Police', emoji: '🚓' },
   hazard: { label: 'Hazard', emoji: '⚠️' },
@@ -113,9 +132,9 @@ const REPORT_TYPE_META: Record<string, { label: string; emoji: string }> = {
 // navigation-oriented appearance without sending tile traffic to OSM's
 // volunteer-run tile servers.
 const LEAFLET_BASE_TILE_URL =
-  'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}';
+  import.meta.env.VITE_MAP_TILE_URL || '/api/map-tile/{z}/{x}/{y}';
 const LEAFLET_REFERENCE_TILE_URL =
-  'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}';
+  import.meta.env.VITE_MAP_LABEL_TILE_URL || '/api/map-label-tile/{z}/{x}/{y}';
 
 function getLeafletAttribution(): string {
   return [
@@ -134,14 +153,75 @@ const ROUTE_LINE_COLOR: Record<Theme, string> = {
   light: '#16B968',
 };
 
+// Navigation units follow the driver's locale. The previous UI hard-coded
+// miles even for India and most of the rest of the world, which makes a
+// navigation product feel foreign before the driver has even moved.
+const USE_METRIC_UNITS = typeof navigator === 'undefined'
+  ? true
+  : !/^en-US(?:-|$)/i.test(navigator.language || '');
+
+function formatTripDistance(meters: number | null | undefined): string {
+  if (meters == null || !Number.isFinite(meters)) return '—';
+  if (USE_METRIC_UNITS) {
+    if (meters < 1000) return `${Math.max(0, Math.round(meters))} m`;
+    return `${(meters / 1000).toFixed(meters < 10000 ? 1 : 0)} km`;
+  }
+  const miles = meters / 1609.344;
+  if (miles < 0.1) return `${Math.max(0, Math.round(meters * 3.28084))} ft`;
+  return `${miles.toFixed(miles < 10 ? 1 : 0)} mi`;
+}
+
 const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, onToggleTheme }) => {
+  void currentUserId; // Advertising showcase does not publish or attribute live campaigns.
+  // Give icon-only and text buttons a consistent native tooltip without
+  // requiring every feature component to duplicate title/aria-label wiring.
+  // This is deliberately presentation-only; it never changes click behavior.
+  useEffect(() => {
+    const root = document.querySelector('.navigation-view');
+    if (!root) return;
+    const labelButton = (button: HTMLButtonElement) => {
+      if (button.title.trim()) return;
+      const label = button.getAttribute('aria-label')?.trim()
+        || button.getAttribute('data-tooltip')?.trim()
+        || button.textContent?.replace(/\s+/g, ' ').trim();
+      if (label) button.title = label.length > 80 ? `${label.slice(0, 77)}…` : label;
+    };
+    root.querySelectorAll('button').forEach((button) => labelButton(button as HTMLButtonElement));
+    const observer = new MutationObserver((records) => {
+      for (const record of records) {
+        if (record.type === 'childList') {
+          record.addedNodes.forEach((node) => {
+            if (!(node instanceof Element)) return;
+            if (node instanceof HTMLButtonElement) labelButton(node);
+            node.querySelectorAll?.('button').forEach((button) => labelButton(button as HTMLButtonElement));
+          });
+        } else if (record.target instanceof HTMLButtonElement) {
+          // Keep tooltip text in sync for controls whose label changes state.
+          record.target.removeAttribute('title');
+          labelButton(record.target);
+        }
+      }
+    });
+    observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['aria-label', 'data-tooltip'] });
+    return () => observer.disconnect();
+  }, []);
   const [splitView, setSplitView] = useState(false);
+  // 3D is a navigation scene, not a transient GPS overlay. Once entered for a
+  // maneuver, keep it open until that maneuver is completed or the driver
+  // explicitly returns to 2D. This prevents GPS jitter/presentation changes
+  // from opening and closing the scene every few seconds.
+  const immersiveManeuverRef = useRef<number | null>(null);
+  // When the driver explicitly exits a 3D preview, do not immediately reopen
+  // it on the very next GPS/render tick. The dismissal lasts until the current
+  // maneuver changes or is passed.
+  const immersiveDismissedManeuverRef = useRef<number | null>(null);
   const [userLocation, setUserLocation] = useState<Location | null>(null);
   const [destination, setDestination] = useState<Location | null>(() => readNavigationSession()?.destination ?? null);
   const [routeOptions, setRouteOptions] = useState<Route3DHighlight[]>(() => readNavigationSession()?.routeOptions ?? []);
   const [selectedRouteIndex, setSelectedRouteIndex] = useState(() => readNavigationSession()?.selectedRouteIndex ?? 0);
   const [routeDecisionProfiles, setRouteDecisionProfiles] = useState<RouteDecisionProfile[]>([]);
   const [tripIntelligence, setTripIntelligence] = useState<TripIntelligenceSummary | null>(null);
+  const [productIntelligence, setProductIntelligence] = useState<ProductIntelligenceResponse | null>(null);
   const [tripStops, setTripStops] = useState<Awaited<ReturnType<typeof findTripStops>>>([]);
   const [tripIntelligenceLoading, setTripIntelligenceLoading] = useState(false);
   const [tripRouteRanks, setTripRouteRanks] = useState<TripRouteRank[]>([]);
@@ -159,6 +239,9 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   const [parkedCars, setParkedCars] = useState<ParkedCar[]>([]);
   const [showParkingPanel, setShowParkingPanel] = useState(false);
   const [showLayersPanel, setShowLayersPanel] = useState(false);
+  const [showBillboardsLayer, setShowBillboardsLayer] = useState(false);
+  const [showAdvertisingStudio, setShowAdvertisingStudio] = useState(false);
+  const [selectedBillboardId, setSelectedBillboardId] = useState<string | null>(null);
   const [showReportsLayer, setShowReportsLayer] = useState(true);
   const [showTrafficLayer, setShowTrafficLayer] = useState(true);
   const [parkingOnly, setParkingOnly] = useState(true);
@@ -166,6 +249,17 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   const [liveTraffic, setLiveTraffic] = useState<Report[]>([]);
   const [liveTrafficVehicles, setLiveTrafficVehicles] = useState<import('../types').TrafficVehicle[]>([]);
   const [billboards, setBillboards] = useState<Billboard[]>([]);
+  const demoBillboards = useMemo<Billboard[]>(() => {
+    // Keep the showcase discoverable even when browser geolocation is denied.
+    // The fallback matches the map's own initial center and is always labelled sample-only.
+    const anchor = userLocation ?? { lat: 37.7749, lng: -122.4194 };
+    return [
+      { id: 'demo-billboard-digital', location: { lat: anchor.lat + 0.0011, lng: anchor.lng + 0.0013 }, is_purchased: false, purchased_by: null, ad_image_url: null, ad_target_url: null, display_start: null, display_end: null, click_count: 0 },
+      { id: 'demo-billboard-static', location: { lat: anchor.lat - 0.0014, lng: anchor.lng + 0.0007 }, is_purchased: false, purchased_by: null, ad_image_url: null, ad_target_url: null, display_start: null, display_end: null, click_count: 0 },
+      { id: 'demo-billboard-roadside', location: { lat: anchor.lat + 0.0004, lng: anchor.lng - 0.0016 }, is_purchased: false, purchased_by: null, ad_image_url: null, ad_target_url: null, display_start: null, display_end: null, click_count: 0 },
+    ];
+  }, [userLocation?.lat, userLocation?.lng]);
+  const billboardInventory = useMemo(() => [...billboards, ...demoBillboards], [billboards, demoBillboards]);
   // Index into route.maneuvers.filter(m => m.is_complex) — the next turn
   // we're watching proximity against. Advances as each turn is passed.
   const [maneuverIndex, setManeuverIndex] = useState(() => readNavigationSession()?.maneuverIndex ?? 0);
@@ -178,8 +272,8 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   // any manual action.
   const [parkedLotId, setParkedLotId] = useState<string | null>(null);
   const [showArOverlay, setShowArOverlay] = useState(false);
+  const [showNavigationOptions, setShowNavigationOptions] = useState(false);
   const [showReportMenu, setShowReportMenu] = useState(false);
-  const [reportSubmitting, setReportSubmitting] = useState(false);
   const [reportError, setReportError] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState(() => readNavigationSession()?.destinationLabel ?? '');
   const [searchResults, setSearchResults] = useState<SmartSearchResult[]>([]);
@@ -213,6 +307,8 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   const rustDecisionAtRef = useRef(0);
   const rustDecisionRequestRef = useRef(0);
   const rustDecisionSignatureRef = useRef('');
+  const rustLastSuccessAtRef = useRef(0);
+  const rustArrivalHandledRef = useRef(false);
   useEffect(() => {
     const engine = navigationEngineRef.current;
     if (!engine) return;
@@ -222,6 +318,9 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   }, [reports, liveTraffic, liveTrafficVehicles, parkingLots, billboards]);
   const navigationPhase = navigationState.phase;
   const navigationStarted = navigationState.sessionActive;
+  useEffect(() => {
+    if (!navigationStarted) rustArrivalHandledRef.current = false;
+  }, [navigationStarted]);
   const dispatchNavigation = (event: NavigationEvent) => {
     const next = navigationEngineRef.current!.dispatch(event);
     setNavigationState(next);
@@ -239,6 +338,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   const [savedPlaces, setSavedPlaces] = useState<SavedPlace[]>(() => getSavedPlaces());
   const [isOnline, setIsOnline] = useState(() => navigator.onLine);
   const [gpsStatus, setGpsStatus] = useState<'locating' | 'good' | 'weak' | 'lost'>('locating');
+  const [gpsStatusMessage, setGpsStatusMessage] = useState<string | null>(null);
   const [navigationConfidence, setNavigationConfidence] = useState(0);
   const [currentLaneEstimate, setCurrentLaneEstimate] = useState<{ laneIndex: number | null; confidence: number } | null>(null);
   const [laneExecution, setLaneExecution] = useState<LaneChangeExecutionState | null>(null);
@@ -252,17 +352,25 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     const session = rustNavigationSessionRef.current!;
     if (!navigationStarted || !navigationEngineSnapshot.route) {
       session.stop();
+      navigationEngineRef.current?.clearRustPolicy();
+      rustLastSuccessAtRef.current = 0;
+      rustDecisionSignatureRef.current = '';
       return;
     }
     let cancelled = false;
     void session.start(navigationEngineSnapshot.route, sceneContext).catch(() => {
       // The local runtime remains responsive if the backend is unavailable.
+      if (!cancelled) {
+        navigationEngineRef.current?.clearRustPolicy();
+        rustLastSuccessAtRef.current = 0;
+        rustDecisionSignatureRef.current = '';
+      }
     });
     return () => {
       cancelled = true;
-      if (cancelled) session.stop();
+      session.stop();
     };
-  }, [navigationStarted, navigationEngineSnapshot.route?.distance_meters, navigationEngineSnapshot.route?.duration_seconds]);
+  }, [navigationStarted, navigationEngineSnapshot.route]);
 
   useEffect(() => {
     if (!navigationStarted || !navigationEngineSnapshot.route) return;
@@ -276,44 +384,47 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     const now = Date.now();
     if (now - rustDecisionAtRef.current < 1000) return;
     rustDecisionAtRef.current = now;
+    if (rustLastSuccessAtRef.current > 0 && now - rustLastSuccessAtRef.current > 3000) {
+      navigationEngineRef.current?.clearRustPolicy();
+      rustDecisionSignatureRef.current = '';
+    }
     const requestId = ++rustDecisionRequestRef.current;
     const snapshot = navigationEngineSnapshot;
+    const currentWayIndex = snapshot.currentWayId == null
+      ? -1
+      : snapshot.plannedWaySequence.indexOf(snapshot.currentWayId);
+    const nextWayId = currentWayIndex >= 0
+      ? snapshot.plannedWaySequence[currentWayIndex + 1] ?? null
+      : null;
     void rustNavigationSessionRef.current!.step({
-      location: snapshot.matched?.location ?? snapshot.route?.segments?.[0]?.coords?.[0] ?? null,
+      // Feed Rust the raw GPS observation. A snapped point can hide genuine
+      // off-route movement and make rerouting impossible to detect.
+      location: snapshot.rawLocation ?? null,
       currentWayId: snapshot.currentWayId,
+      nextWayId,
       currentLaneIndex: snapshot.currentLane?.laneIndex ?? null,
       reports: [...reports, ...liveTraffic].map((report) => ({ location: report.location, type: report.type, confidence: report.confidence })),
       trafficVehicles: liveTrafficVehicles.map((vehicle) => ({ location: vehicle.location })),
       speedMps: snapshot.speedMps,
+      headingDegrees: snapshot.headingDegrees,
       routeReacquire: snapshot.routeReacquire,
       restrictionProhibited: snapshot.restrictionStatus.prohibited,
       restrictionConfidence: snapshot.restrictionStatus.confidence,
     }).then((rustDecision) => {
       if (!rustDecision || requestId !== rustDecisionRequestRef.current) return;
-      const signature = `${rustDecision.spatial_guidance.action}|${rustDecision.spatial_guidance.reason}|${rustDecision.driver_decision.action}|${rustDecision.driver_decision.reason}|${rustDecision.driver_decision.target_lane_index ?? ''}`;
-      if (signature === rustDecisionSignatureRef.current) return;
-      rustDecisionSignatureRef.current = signature;
-      setNavigationEngineSnapshot((current) => ({
-        ...current,
-        spatialGuidance: {
-          action: rustDecision.spatial_guidance.action,
-          confidence: rustDecision.spatial_guidance.confidence,
-          priority: rustDecision.spatial_guidance.priority,
-          reason: rustDecision.spatial_guidance.reason,
-          targetSpeedMps: rustDecision.spatial_guidance.target_speed_mps,
-        },
-        driverDecision: {
-          action: rustDecision.driver_decision.action,
-          priority: rustDecision.driver_decision.priority,
-          confidence: rustDecision.driver_decision.confidence,
-          reason: rustDecision.driver_decision.reason,
-          targetSpeedMps: rustDecision.driver_decision.target_speed_mps,
-          laneChangeDirection: rustDecision.driver_decision.lane_change_direction,
-          targetLaneIndex: rustDecision.driver_decision.target_lane_index,
-        },
-      }));
+      rustLastSuccessAtRef.current = Date.now();
+      rustDecisionSignatureRef.current = '';
+      navigationEngineRef.current?.applyRustPolicy(rustDecision);
+      setNavigationEngineSnapshot(navigationEngineRef.current!.snapshot());
     }).catch(() => {
-      // Rust enrichment is non-blocking; the UI keeps the last valid state.
+      // Rust is authoritative only while its result is fresh. After a short
+      // grace period, immediately return to the local fallback rather than
+      // rendering an indefinitely stale driver decision.
+      if (Date.now() - rustLastSuccessAtRef.current > 3000) {
+        navigationEngineRef.current?.clearRustPolicy();
+        rustDecisionSignatureRef.current = '';
+        setNavigationEngineSnapshot(navigationEngineRef.current!.snapshot());
+      }
     });
   }, [navigationEngineSnapshot, navigationStarted, reports, liveTraffic, liveTrafficVehicles]);
   const [voiceEnabled, setVoiceEnabled] = useState<boolean>(() => { try { return localStorage.getItem('streept_voice_enabled') !== '0'; } catch { return true; } });
@@ -329,13 +440,15 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   // deliberately narrow and cached server-side so this can later switch to a
   // dedicated traffic ingestion provider without changing the UI contract.
   useEffect(() => {
-    if (!navigationStarted || !userLocation) return;
+    if (!navigationStarted) return;
     let cancelled = false;
     const refresh = async () => {
+      const location = userLocationRef.current;
+      if (!location) return;
       try {
         const [data, vehicles] = await Promise.all([
-          getLiveTraffic(userLocation, 2500),
-          getLiveTrafficVehicles(userLocation, 2500),
+          getLiveTraffic(location, 2500),
+          getLiveTrafficVehicles(location, 2500),
         ]);
         if (!cancelled) {
           const snapshot = liveTrafficStreamRef.current!.replace(data);
@@ -347,19 +460,13 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
         recordNavigationMetric('traffic_refresh_failed');
       }
     };
-    refresh();
+    void refresh();
     const timer = window.setInterval(refresh, 30000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [navigationStarted, userLocation?.lat, userLocation?.lng]);
+  }, [navigationStarted]);
 
-  // Which billboard's purchase form is currently open, plus its draft
-  // field values and any submission error.
-  const [billboardFormId, setBillboardFormId] = useState<string | null>(null);
-  const [billboardFormAdImage, setBillboardFormAdImage] = useState('');
-  const [billboardFormAdTarget, setBillboardFormAdTarget] = useState('');
-  const [billboardFormDurationHours, setBillboardFormDurationHours] = useState(24);
-  const [billboardSubmitting, setBillboardSubmitting] = useState(false);
-  const [billboardError, setBillboardError] = useState<string | null>(null);
+  // Advertising is showcase-only in this build. Campaign drafts stay in component state;
+  // no publishing, click tracking, billing, or external advertiser API is invoked.
   const mapRef = useRef<L.Map | null>(null);
   const followMapRef = useRef(true);
   const lastMapFollowAtRef = useRef(0);
@@ -385,7 +492,9 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   const speedMpsRef = useRef<number | null>(null);
   const headingDegRef = useRef<number | null>(null);
   const offRouteSamplesRef = useRef(0);
+  const offRouteLastSampleAtRef = useRef<number | null>(null);
   const spokenGuidanceRef = useRef<Set<string>>(new Set());
+  const lastNearbyRefreshRef = useRef<{ location: Location; timestampMs: number } | null>(null);
 
   // The immersive pane owns all 3D rendering. Keeping one 3D renderer avoids
   // running a hidden WebGL map alongside the visible Cesium scene.
@@ -409,6 +518,16 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     // turn, which requires continuous updates as they drive. Mount-only:
     // unlike the map renderer setup above, this doesn't need to restart on
     // theme changes.
+    const availabilityMessage = geolocationAvailabilityMessage(
+      typeof window !== 'undefined' ? window.isSecureContext : false,
+      typeof navigator !== 'undefined' && 'geolocation' in navigator && Boolean(navigator.geolocation),
+    );
+    if (availabilityMessage) {
+      setGpsStatus('lost');
+      setGpsStatusMessage(availabilityMessage);
+      return;
+    }
+
     if (navigator.geolocation) {
       watchIdRef.current = navigator.geolocation.watchPosition(
         (position) => {
@@ -416,6 +535,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
             lat: position.coords.latitude,
             lng: position.coords.longitude,
           };
+          setGpsStatusMessage(null);
           const now = Number.isFinite(position.timestamp) && position.timestamp > 0 ? position.timestamp : Date.now();
           const accuracy = Number.isFinite(position.coords.accuracy) ? position.coords.accuracy : null;
           gpsAccuracyRef.current = accuracy;
@@ -426,7 +546,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
 
           const loc = smoothLocation(smoothedLocationRef.current, rawLoc);
           smoothedLocationRef.current = loc;
-          setGpsStatus(accuracy != null && accuracy <= 25 ? 'good' : 'weak');
+          setGpsStatus(accuracy == null || accuracy <= 60 ? 'good' : accuracy <= 140 ? 'weak' : 'weak');
 
           // Prefer the browser's own speed reading; fall back to computing
           // it from consecutive fixes (position.coords.speed is frequently
@@ -485,21 +605,27 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
           matchedSegmentIndexRef.current = engineSnapshot.matched?.segmentIndex ?? null;
           setNavigationConfidence(engineSnapshot.matched?.confidence ?? 1);
           setCurrentLaneEstimate(engineSnapshot.currentLane ? { laneIndex: engineSnapshot.currentLane.laneIndex, confidence: engineSnapshot.currentLane.confidence } : null);
-          setUserLocation(engineFix.location ?? loc);
+          // Keep the visible/user reference on the raw GPS fix. The engine
+          // retains the snapped match separately for route geometry.
+          setUserLocation(loc);
         },
         (error) => {
           console.error('Error getting location:', error);
-          // Preserve the last trustworthy fix during transient GPS failures.
-          // Dropping the marker to null makes a navigation UI jump, which is
-          // worse than briefly showing a stale-but-known position.
-          setGpsStatus('lost');
-          if (!lastFixRef.current) {
-            setUserLocation(null);
-            smoothedLocationRef.current = null;
-            matchedProgressRef.current = null;
+          const errorMessage = geolocationErrorMessage(error.code);
+          setGpsStatusMessage(lastFixRef.current
+            ? 'GPS signal interrupted. Keeping the last known position while trying to reconnect.'
+            : errorMessage);
+          // A browser geolocation timeout is not the same thing as a true GPS
+          // loss. Keep the last trustworthy fix and let the continuity timer
+          // decide when the driver-facing state should become LOST.
+          setGpsStatus(lastFixRef.current ? 'weak' : 'locating');
+          if (!lastFixRef.current && error.code === 1) {
+            setGpsStatus('lost');
+          } else if (lastFixRef.current) {
+            setGpsStatus('weak');
           }
         },
-        { enableHighAccuracy: true, maximumAge: 2000 }
+        { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 }
       );
     }
 
@@ -551,9 +677,12 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   }, [navigationStarted, userLocation]);
 
   useEffect(() => {
-    if (userLocation && isOnline) {
-      loadNearbyData(userLocation);
-    }
+    if (!userLocation || !isOnline) return;
+    const now = Date.now();
+    const previous = lastNearbyRefreshRef.current;
+    if (previous && now - previous.timestampMs < 30000 && haversineDistanceMeters(previous.location, userLocation) < 300) return;
+    lastNearbyRefreshRef.current = { location: userLocation, timestampMs: now };
+    void loadNearbyData(userLocation);
   }, [userLocation?.lat, userLocation?.lng, isOnline]);
 
   useEffect(() => {
@@ -572,13 +701,14 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
         maxDurationMs: 15000,
       });
       if (!estimate) {
-        if (now - last.t > 9000) setGpsStatus('lost');
+        if (now - last.t > 45000 && document.visibilityState === 'visible') setGpsStatus('lost');
         return;
       }
 
       gpsAccuracyRef.current = continuityAccuracyMeters(estimate.elapsedMs);
-      setGpsStatus(estimate.elapsedMs > 9000 ? 'lost' : 'weak');
+      setGpsStatus(estimate.elapsedMs > 20000 ? 'lost' : 'weak');
       const continuity = navigationEngineRef.current!.tickContinuity(now);
+      setNavigationEngineSnapshot(navigationEngineRef.current!.snapshot());
       matchedProgressRef.current = continuity.matched?.progressMeters ?? null;
       matchedSegmentIndexRef.current = continuity.matched?.segmentIndex ?? null;
       setNavigationConfidence(continuity.matched?.confidence ?? estimate.confidence);
@@ -592,7 +722,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     const timer = window.setInterval(() => {
       const last = gpsLastUpdateMs;
       if (last == null) return;
-      if (Date.now() - last > 9000) setGpsStatus('lost');
+      if (Date.now() - last > 45000 && document.visibilityState === 'visible') setGpsStatus('lost');
     }, 2000);
     return () => window.clearInterval(timer);
   }, [navigationStarted, gpsLastUpdateMs]);
@@ -663,7 +793,15 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     routeIndexRef.current = routePolyline.length >= 2 ? buildNavigationRouteIndex(routePolyline) : null;
     navigationEngineRef.current!.setRoute(route);
     setNavigationEngineSnapshot(navigationEngineRef.current!.snapshot());
-    if (!route) { matchedProgressRef.current = null; matchedSegmentIndexRef.current = null; routeIndexRef.current = null; }
+    if (!route) {
+      matchedProgressRef.current = null;
+      matchedSegmentIndexRef.current = null;
+      routeIndexRef.current = null;
+      setManeuverIndex(0);
+    } else {
+      const firstDriverManeuver = route.maneuvers.findIndex((maneuver) => !isSyntheticManeuver(maneuver));
+      setManeuverIndex(firstDriverManeuver >= 0 ? firstDriverManeuver : 0);
+    }
   }, [routePolyline, route]);
 
   const maneuverDistances = useMemo(() => {
@@ -679,55 +817,55 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     gpsLastUpdateMs,
   ), [navigationConfidence, gpsLastUpdateMs]);
 
-  // The actual split-view feature: watch how far along the route the
-  // driver is from the next upcoming complex maneuver, with a
-  // speed-adaptive trigger distance, and flip into 3D once they're close.
-  //
-  // Using distance-*along the route* (rather than straight-line distance to
-  // the maneuver's coordinates) means a GPS tick that jumps past a turn at
-  // speed just shows up as "remaining distance went to zero" — no special
-  // missed-turn heuristic needed. Genuinely leaving the route (a real missed
-  // turn, wrong exit, detour) shows up as a large lateral offset from the
-  // route line instead, which triggers a reroute below.
-  //
-  // A route is only a preview until the user explicitly presses Start
-  // navigation. Once started, live GPS drives the maneuver tracking even if
-  // the route was originally planned from a custom starting point.
+  // 3D scene lifecycle: a scene is a deliberate navigation mode, not a
+  // per-GPS presentation decision. Once entered, it remains locked to the
+  // maneuver that opened it until that maneuver is actually passed, the route
+  // is genuinely lost, or the driver explicitly exits to 2D.
   useEffect(() => {
-    if (!route || !userLocation || routePolyline.length < 2 || !navigationStarted) {
+    if (!route || !navigationStarted || routePolyline.length < 2 || !userLocation) {
+      if (!navigationStarted || !route) {
+        immersiveManeuverRef.current = null;
+        immersiveDismissedManeuverRef.current = null;
+        setSplitView(false);
+        setActiveManeuver(null);
+      }
       return;
     }
 
     const userProjection = projectOntoPolyline(userLocation, routePolyline);
-    if (!userProjection) {
-      return;
+    if (!userProjection) return;
+
+    const rustTracking = navigationEngineSnapshot.rustRouteTracking;
+    const rustOwnsTracking = rustTracking != null;
+    const rustManeuverIndex = rustTracking?.nextManeuverIndex ?? null;
+    const rustManeuverDistance = rustTracking?.nextManeuverDistanceMeters ?? null;
+    const accuracy = gpsAccuracyRef.current ?? 60;
+    const effectiveOffRouteDistance = Math.max(OFF_ROUTE_DISTANCE_M, Math.min(120, accuracy * 1.15));
+
+    // Do not let a single noisy fix throw the driver into a reroute. Rust can
+    // explicitly mark a reliable off-route state; the local fallback requires
+    // several consecutive samples before it takes action.
+    const localOffRoute = userProjection.distanceFromLineMeters > effectiveOffRouteDistance;
+    const reliableRustOffRoute = rustOwnsTracking && rustTracking.offRoute && (rustTracking.confidence ?? 0) >= 0.55;
+    const sampleTimestamp = gpsLastUpdateMs ?? 0;
+    if (sampleTimestamp !== offRouteLastSampleAtRef.current) {
+      offRouteLastSampleAtRef.current = sampleTimestamp;
+      if (reliableRustOffRoute || localOffRoute) offRouteSamplesRef.current += 1;
+      else offRouteSamplesRef.current = Math.max(0, offRouteSamplesRef.current - 1);
     }
 
-    // Off-route: the driver's position no longer lies near the planned
-    // route at all. Request a fresh route from here rather than continuing
-    // to track maneuvers on a road they're no longer on. Skipped while
-    // offline — the request would just fail, repeatedly, every tick.
-    const accuracy = gpsAccuracyRef.current ?? 0;
-    const effectiveOffRouteDistance = Math.max(OFF_ROUTE_DISTANCE_M, Math.min(110, accuracy * 0.9));
-    if (userProjection.distanceFromLineMeters > effectiveOffRouteDistance) {
-      offRouteSamplesRef.current += 1;
-    } else {
-      offRouteSamplesRef.current = 0;
-    }
-
-    // A single noisy fix should never cause a route reset. Require sustained
-    // evidence unless the vehicle is clearly far from the route.
-    const clearlyOffRoute = userProjection.distanceFromLineMeters > 110;
-    if (offRouteSamplesRef.current >= 3 || clearlyOffRoute) {
-      // Never spend a reroute on a stale/weak GPS signal. Wait for another
-      // trustworthy fix so a tunnel or urban-canyon dropout does not create
-      // a fake detour and replace the driver's valid route.
+    const clearlyOffRoute = reliableRustOffRoute || offRouteSamplesRef.current >= 5;
+    if (clearlyOffRoute) {
+      immersiveManeuverRef.current = null;
+      setSplitView(false);
+      setActiveManeuver(null);
       const gpsFreshEnough = navigationHealth.gps !== 'lost' && navigationConfidence >= 0.28;
       if (destination && isOnline && gpsFreshEnough) {
         const now = Date.now();
         if (now - lastRerouteAtRef.current > REROUTE_COOLDOWN_MS) {
           lastRerouteAtRef.current = now;
           offRouteSamplesRef.current = 0;
+          offRouteLastSampleAtRef.current = null;
           dispatchNavigation({ type: 'REROUTE' });
           loadRoute(userLocation, destination, true);
         }
@@ -742,39 +880,119 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
       scene: sceneContext,
       snapshot: navigationEngineSnapshot,
     });
-    const target = spatialPlan.maneuver
-      ? maneuverDistances.find((item) => item.maneuver === spatialPlan.maneuver) ?? null
-      : null;
-    const remainingDistance = spatialPlan.distanceToManeuverMeters !== null
-      ? spatialPlan.distanceToManeuverMeters
-      : target?.distanceAlong == null
-        ? null
-        : Math.max(0, target.distanceAlong - userProjection.distanceAlongMeters);
 
-    if (!target || remainingDistance === null) {
-      setSplitView(false);
+    // Once a scene is locked, never replace its maneuver merely because the
+    // next GPS fix temporarily produces no target. Keep the locked maneuver
+    // visible until the navigation engine proves it has been passed.
+    if (immersiveManeuverRef.current !== null) {
+      const lockedIndex = immersiveManeuverRef.current;
+      const lockedTarget = maneuverDistances[lockedIndex]?.maneuver ?? activeManeuver;
+      if (!lockedTarget) {
+        immersiveManeuverRef.current = null;
+        setSplitView(false);
+        setActiveManeuver(null);
+        return;
+      }
+
+      const currentIndex = rustManeuverIndex ?? maneuverDistances.findIndex((item) => item.maneuver === lockedTarget);
+      const lockedProjection = projectOntoPolyline(lockedTarget.location, routePolyline);
+      const progressedPastLockedTarget = lockedProjection != null
+        && userProjection.distanceAlongMeters >= lockedProjection.distanceAlongMeters + MANEUVER_PASS_DISTANCE_M;
+      const passed = progressedPastLockedTarget || (rustOwnsTracking
+        ? rustTracking?.maneuverPassed === true && (rustManeuverIndex == null || rustManeuverIndex > lockedIndex)
+        : currentIndex > lockedIndex && progressedPastLockedTarget);
+      // Do not close the immersive view merely because the vehicle gets
+      // close to the maneuver. The driver should keep seeing the junction
+      // through the turn; closure is driven by actual route progress past the
+      // locked maneuver. This prevents the 3D scene from disappearing early.
+      if (passed) {
+        immersiveManeuverRef.current = null;
+        immersiveDismissedManeuverRef.current = null;
+        setSplitView(false);
+        setActiveManeuver(null);
+        setManeuverIndex(Math.min(lockedIndex + 1, Math.max(0, maneuverDistances.length - 1)));
+        return;
+      }
+
+      setManeuverIndex(lockedIndex);
+      setActiveManeuver(lockedTarget);
+      setSplitView(true);
+      return;
+    }
+
+    const targetIndex = rustOwnsTracking && rustManeuverIndex != null
+      ? rustManeuverIndex
+      : maneuverDistances.findIndex((item) => item.maneuver === spatialPlan.maneuver);
+    const target = targetIndex >= 0 ? maneuverDistances[targetIndex] ?? null : null;
+
+    // Routing engines commonly emit a zero-distance `depart` maneuver at the
+    // beginning of a route. It is an implementation detail, not a turn the
+    // driver should see. Advance past synthetic maneuvers before presentation
+    // or 3D triggering so the cockpit never gets stuck on "Start driving / Now".
+    if (target && isSyntheticManeuver(target.maneuver)) {
+      const nextDriverIndex = maneuverDistances.findIndex((item, index) => index > targetIndex && !isSyntheticManeuver(item.maneuver));
+      if (nextDriverIndex >= 0) {
+        setManeuverIndex(nextDriverIndex);
+        setActiveManeuver(null);
+        setSplitView(false);
+      }
+      return;
+    }
+
+    const remainingDistance = rustOwnsTracking && rustManeuverDistance != null
+      ? rustManeuverDistance
+      : spatialPlan.distanceToManeuverMeters != null
+        ? spatialPlan.distanceToManeuverMeters
+        : target?.distanceAlong == null
+          ? null
+          : Math.max(0, target.distanceAlong - userProjection.distanceAlongMeters);
+
+    if (!target || remainingDistance == null) {
       setActiveManeuver(null);
-      setLaneExecution(null);
+      setSplitView(false);
       return;
     }
 
     const triggerDistance = Math.min(
       MAX_TRIGGER_DISTANCE_M,
-      Math.max(MIN_TRIGGER_DISTANCE_M, Math.max(speedMps * LOOKAHEAD_SECONDS, spatialPlan.experience?.triggerDistanceMeters ?? MIN_TRIGGER_DISTANCE_M))
+      Math.max(
+        MIN_TRIGGER_DISTANCE_M,
+        Math.max(speedMps * LOOKAHEAD_SECONDS, spatialPlan.experience?.triggerDistanceMeters ?? MIN_TRIGGER_DISTANCE_M),
+      ),
     );
 
+    if (targetIndex !== maneuverIndex && targetIndex >= 0) setManeuverIndex(targetIndex);
+
     if (remainingDistance <= MANEUVER_PASS_DISTANCE_M) {
-      setManeuverIndex((i) => i + 1);
-      setSplitView(false);
+      immersiveDismissedManeuverRef.current = null;
       setActiveManeuver(null);
-    } else if (remainingDistance <= triggerDistance && spatialPlan.presentation !== 'map') {
-      setSplitView(spatialPlan.presentation === 'immersive');
-      setActiveManeuver(target.maneuver);
-    } else {
       setSplitView(false);
-      setActiveManeuver(null);
+      return;
     }
-  }, [userLocation, route, routePolyline, maneuverDistances, maneuverIndex, speedMps, destination, isOnline, navigationStarted, navigationHealth.gps, navigationConfidence]);
+
+    // If the driver explicitly closed this maneuver's 3D view, respect that
+    // choice until the maneuver changes. This is essential: an exit button
+    // must not fight the navigation loop and reopen the scene immediately.
+    if (immersiveDismissedManeuverRef.current === targetIndex) {
+      setActiveManeuver(null);
+      setSplitView(false);
+      return;
+    }
+
+    // Normal driving remains a clean 2D navigation experience. Only the
+    // navigation engine's explicit immersive presentation decision may open
+    // the 3D scene.
+    if (remainingDistance <= triggerDistance && spatialPlan.presentation === 'immersive') {
+      immersiveManeuverRef.current = targetIndex;
+      setManeuverIndex(targetIndex);
+      setActiveManeuver(target.maneuver);
+      setSplitView(true);
+      return;
+    }
+
+    setActiveManeuver(null);
+    setSplitView(false);
+  }, [userLocation, route, routePolyline, maneuverDistances, maneuverIndex, speedMps, destination, isOnline, navigationStarted, navigationHealth.gps, navigationConfidence, gpsLastUpdateMs, navigationEngineSnapshot.rustRouteTracking, sceneContext, activeManeuver]);
 
   useEffect(() => {
     if (!navigationStarted || maneuverDistances.length === 0) return;
@@ -786,12 +1004,9 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
 
   useEffect(() => {
     if (!navigationStarted || !userLocation || !destination || routePolyline.length < 2) return;
-    const progress = getNavigationProgress(
-      userLocation,
-      routePolyline,
-      destination,
-      route?.distance_meters ?? null,
-    );
+    const rustProgress = navigationEngineSnapshot.rustRouteTracking;
+    if (rustProgress) return;
+    const progress = getNavigationProgress(userLocation, routePolyline, destination, route?.distance_meters ?? null);
     if (progress.arrived) {
       navigationSessionRef.current = false;
       if ('speechSynthesis' in window) {
@@ -803,18 +1018,43 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
       spokenGuidanceRef.current.clear();
     recordNavigationMetric('navigation_arrived');
       dispatchNavigation({ type: 'ARRIVE' });
+      immersiveManeuverRef.current = null;
+      immersiveDismissedManeuverRef.current = null;
       setSplitView(false);
       setActiveManeuver(null);
     }
-  }, [navigationStarted, userLocation, destination, routePolyline, route]);
+  }, [navigationStarted, userLocation, destination, routePolyline, route, navigationEngineSnapshot.rustRouteTracking]);
+
+  useEffect(() => {
+    const tracking = navigationEngineSnapshot.rustRouteTracking;
+    if (!tracking?.arrived || !destination || rustArrivalHandledRef.current) return;
+    rustArrivalHandledRef.current = true;
+    navigationSessionRef.current = false;
+    if ('speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance('You have arrived at your destination.');
+      utterance.rate = 1.0;
+      window.speechSynthesis.speak(utterance);
+    }
+    spokenGuidanceRef.current.clear();
+    recordNavigationMetric('navigation_arrived');
+    immersiveManeuverRef.current = null;
+    immersiveDismissedManeuverRef.current = null;
+    setSplitView(false);
+    setActiveManeuver(null);
+  }, [navigationEngineSnapshot.rustRouteTracking, destination]);
 
   const activeManeuverRemainingM = useMemo(() => {
+    const rustTracking = navigationEngineSnapshot.rustRouteTracking;
+    if (rustTracking?.nextManeuverIndex != null && rustTracking.nextManeuverDistanceMeters != null && maneuverDistances[rustTracking.nextManeuverIndex]?.maneuver === activeManeuver) {
+      return Math.max(0, Math.round(rustTracking.nextManeuverDistanceMeters));
+    }
     if (!activeManeuver || !userLocation || routePolyline.length < 2) return null;
     const userProj = projectOntoPolyline(userLocation, routePolyline);
     const targetEntry = maneuverDistances.find((md) => md.maneuver === activeManeuver);
     if (!userProj || !targetEntry || targetEntry.distanceAlong === null) return null;
     return Math.max(0, Math.round(targetEntry.distanceAlong - userProj.distanceAlongMeters));
-  }, [activeManeuver, userLocation, routePolyline, maneuverDistances]);
+  }, [activeManeuver, userLocation, routePolyline, maneuverDistances, navigationEngineSnapshot.rustRouteTracking]);
 
   useEffect(() => {
     const engine = navigationEngineRef.current;
@@ -911,28 +1151,48 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
       }
     }
     const distanceText = threshold >= 100 ? `${threshold} meters` : `${threshold} meters`;
-    speakNavigationPrompt(`In ${distanceText}, ${activeManeuver.instruction}`, `${maneuverIndex}:${threshold}`, {
+    speakNavigationPrompt(`In ${distanceText}, ${driverInstruction(activeManeuver)}`, `${maneuverIndex}:${threshold}`, {
       rate: speedMps > 18 ? 1.06 : 1.02,
       volume: 0.92,
       priority: threshold <= 100,
     });
   }, [navigationStarted, activeManeuver, activeManeuverRemainingM, maneuverIndex, voiceEnabled, speedMps, currentLaneEstimate, laneExecution]);
 
-  const handleCreateReport = async (type: string) => {
+  const handleCreateReport = (type: string) => {
     if (!userLocation) return;
-    setReportSubmitting(true);
+    const allowedTypes = ['cop', 'hazard', 'construction', 'accident', 'traffic_jam', 'closed_lane'] as const;
+    if (!allowedTypes.includes(type as typeof allowedTypes[number])) return;
+    const reportType = type as Report['type'];
+    const clientReportId = `sr_${typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `${Date.now()}_${Math.random().toString(36).slice(2, 12)}`}`;
+    const now = Date.now();
+    const optimistic: Report = {
+      id: `pending:${clientReportId}`, type: reportType, location: { ...userLocation }, photo_url: null,
+      reported_at: new Date(now).toISOString(), expires_at: new Date(now + 30 * 60 * 1000).toISOString(),
+      reporter_id: 'anonymous', confirmations: 0, dismissals: 0, confidence: 0.35,
+    };
+    // Commit locally first. Reporting never makes the map button wait for a server round-trip.
+    setReports((prev) => [optimistic, ...prev]);
+    setShowReportMenu(false);
     setReportError(null);
-    try {
-      const newReport = await createReport(type, userLocation);
-      setReports((prev) => [newReport, ...prev]);
-      setShowReportMenu(false);
-      showInteractionToast(`${REPORT_TYPE_META[type]?.label ?? 'Report'} added to the live map`);
-    } catch (error) {
-      console.error('Error creating report:', error);
-      setReportError('Could not submit report — please try again.');
-    } finally {
-      setReportSubmitting(false);
-    }
+    showInteractionToast(isOnline ? `${REPORT_TYPE_META[type]?.label ?? 'Report'} added — syncing` : 'Report saved on this device; it will sync when online');
+    const pending = { clientReportId, type: reportType, location: { ...userLocation }, createdAt: now };
+    void (async () => {
+      if (!isOnline) {
+        const stored = await enqueueOfflineReport(pending);
+        if (!stored) setReportError('Report is visible locally, but browser storage is unavailable. Keep this tab open until you reconnect.');
+        return;
+      }
+      try {
+        const newReport = await createReport(reportType, userLocation, undefined, undefined, clientReportId);
+        setReports((prev) => [newReport, ...prev.filter((report) => report.id !== optimistic.id && report.id !== newReport.id)]);
+        await removePendingReport(clientReportId);
+        showInteractionToast(`${REPORT_TYPE_META[type]?.label ?? 'Report'} added to the live map`);
+      } catch (error) {
+        console.warn('Report will be retried safely when connectivity returns:', error);
+        const stored = await enqueueOfflineReport(pending);
+        if (!stored) setReportError('Report is visible locally, but could not be queued for sync.');
+      }
+    })();
   };
 
   const handleConfirmReport = async (report: Report) => {
@@ -958,58 +1218,6 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
       );
     } catch (error) {
       console.error('Error dismissing report:', error);
-    }
-  };
-
-  const openBillboardForm = (billboard: Billboard) => {
-    setBillboardFormId(billboard.id);
-    setBillboardFormAdImage('');
-    setBillboardFormAdTarget('');
-    setBillboardFormDurationHours(24);
-    setBillboardError(null);
-  };
-
-  const handlePurchaseBillboard = async () => {
-    if (!billboardFormId) return;
-    if (!billboardFormAdImage.trim() || !billboardFormAdTarget.trim()) {
-      setBillboardError('Ad image URL and target URL are both required.');
-      return;
-    }
-    setBillboardSubmitting(true);
-    setBillboardError(null);
-    try {
-      const displayStart = new Date();
-      const displayEnd = new Date(displayStart.getTime() + billboardFormDurationHours * 60 * 60 * 1000);
-      const result = await purchaseBillboard(
-        billboardFormId,
-        billboardFormAdImage.trim(),
-        billboardFormAdTarget.trim(),
-        displayStart.toISOString(),
-        displayEnd.toISOString()
-      );
-      if (!result.success || !result.data) {
-        setBillboardError(result.error?.message ?? 'Could not publish this ad.');
-        return;
-      }
-      setBillboards((prev) => prev.map((b) => (b.id === result.data!.id ? result.data! : b)));
-      setBillboardFormId(null);
-    } catch (error) {
-      console.error('Error purchasing billboard:', error);
-      setBillboardError('Could not publish this ad — please try again.');
-    } finally {
-      setBillboardSubmitting(false);
-    }
-  };
-
-  const handleBillboardAdClick = async (billboard: Billboard) => {
-    const updatedCount = await clickBillboard(billboard.id);
-    if (updatedCount !== null) {
-      setBillboards((prev) =>
-        prev.map((b) => (b.id === billboard.id ? { ...b, click_count: updatedCount } : b))
-      );
-    }
-    if (billboard.ad_target_url) {
-      window.open(billboard.ad_target_url, '_blank', 'noopener,noreferrer');
     }
   };
 
@@ -1296,18 +1504,8 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     // Selecting a new destination always returns the app to planning mode.
     // This prevents an old navigation session from silently following a new
     // destination while the user is still editing the trip.
-    navigationSessionRef.current = false;
-    clearNavigationSession();
-    routeRequestIdRef.current += 1;
-    lastPreviewRouteRef.current = null;
-    setRouteOptions([]);
-    setRouteDecisionProfiles([]);
-    setRouteCommunityIntelligence(new Map());
-    setRouteError(null);
-    dispatchNavigation({ type: 'PLAN' });
-    setSplitView(false);
-    setActiveManeuver(null);
-    setManeuverIndex(0);
+    resetRouteForDestinationChange();
+    setRoutePreviewFocused(true);
     setDestination(result.location);
     setSearchQuery(result.display_name);
     setShowSearchResults(false);
@@ -1358,6 +1556,10 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   const handleSelectStartResult = (result: GeocodeResult) => {
     navigationSessionRef.current = false;
     clearNavigationSession();
+    immersiveManeuverRef.current = null;
+    immersiveDismissedManeuverRef.current = null;
+    setShowNavigationOptions(false);
+    setRouteError(null);
     dispatchNavigation({ type: 'PLAN' });
     setSplitView(false);
     setActiveManeuver(null);
@@ -1371,6 +1573,8 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   const handleUseCurrentLocationAsStart = () => {
     navigationSessionRef.current = false;
     clearNavigationSession();
+    setShowNavigationOptions(false);
+    setRouteError(null);
     dispatchNavigation({ type: 'PLAN' });
     setSplitView(false);
     setActiveManeuver(null);
@@ -1403,13 +1607,30 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     return () => { cancelled = true; };
   }, [destination?.lat, destination?.lng, isOnline]);
 
-  const handleNavigateToParking = (lot: ParkingLot) => {
+  const resetRouteForDestinationChange = () => {
+    // A new destination must never inherit the previous destination's route.
+    // In particular, the preview effect intentionally skips work while a route
+    // exists, so leaving routeOptions populated here makes map/parking picks
+    // silently keep the old route and can start navigation to the wrong place.
     navigationSessionRef.current = false;
     clearNavigationSession();
-    dispatchNavigation({ type: 'PLAN' });
-    setSplitView(false);
+    routeRequestIdRef.current += 1; // invalidate any in-flight request
+    lastPreviewRouteRef.current = null;
+    setRouteOptions([]);
+    setRouteDecisionProfiles([]);
+    setRouteCommunityIntelligence(new Map());
+    setTripRouteRanks([]);
+    setRouteError(null);
     setActiveManeuver(null);
     setManeuverIndex(0);
+    setSplitView(false);
+    dispatchNavigation({ type: 'PLAN' });
+    immersiveManeuverRef.current = null;
+    immersiveDismissedManeuverRef.current = null;
+  };
+
+  const handleNavigateToParking = (lot: ParkingLot) => {
+    resetRouteForDestinationChange();
     setSelectedParkingLotId(lot.id);
     setDestination(lot.location);
     setSearchQuery(lot.name ? `Parking · ${lot.name}` : 'Parking near destination');
@@ -1417,19 +1638,41 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   };
 
   const handleStartNavigation = () => {
+    // Validate the trip before changing follow mode, resetting guidance, or
+    // recording a start event. A stale/missing route must not look like a
+    // successful navigation start to the user or analytics.
+    if (!destination) {
+      setInteractionToast('Choose a destination before starting navigation.');
+      return;
+    }
+    if (!route) {
+      setInteractionToast('Your route is not ready yet. Choose a route or try calculating it again.');
+      return;
+    }
+
     offRouteSamplesRef.current = 0;
+    // Starting a trip is an explicit request to follow the driver. If the
+    // user explored the map while planning, restore follow mode immediately.
+    followMapRef.current = true;
+    if (userLocation && mapRef.current) {
+      mapRef.current.flyTo([userLocation.lat, userLocation.lng], Math.max(mapRef.current.getZoom(), 16), { duration: 0.55 });
+    }
+    offRouteLastSampleAtRef.current = null;
     spokenGuidanceRef.current.clear();
     lastRerouteAtRef.current = 0;
-    if (!route || !destination) return;
 
     navigationSessionRef.current = true;
+    immersiveManeuverRef.current = null;
+    immersiveDismissedManeuverRef.current = null;
     recordNavigationMetric('navigation_started');
     dispatchNavigation({ type: 'START', hasRoute: true });
     setShowSearchResults(false);
     setShowStartResults(false);
+    setShowNavigationOptions(false);
     setSplitView(false);
     setActiveManeuver(null);
-    setManeuverIndex(0);
+    const firstDriverManeuver = maneuverDistances.findIndex(({ maneuver }) => !isSyntheticManeuver(maneuver));
+    setManeuverIndex(firstDriverManeuver >= 0 ? firstDriverManeuver : 0);
 
     // A manually entered start is for planning. Once Start is pressed, a
     // navigation app should use the driver's actual live position when it is
@@ -1473,6 +1716,8 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     offRouteSamplesRef.current = 0;
     navigationSessionRef.current = false;
     clearNavigationSession();
+    setShowNavigationOptions(false);
+    setRouteError(null);
     dispatchNavigation({ type: 'PLAN' });
     setSplitView(false);
     setActiveManeuver(null);
@@ -1485,6 +1730,10 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     // destination should be a fixed point, not a moving GPS target), so
     // this is a no-op unless a custom start is already set.
     if (!destination || !customStart) return;
+    // Swapping endpoints changes the route identity just as much as picking a
+    // new destination. Invalidate cached/in-flight route state before changing
+    // either endpoint so Start Navigation cannot reuse the old direction.
+    resetRouteForDestinationChange();
     const oldStart = customStart;
     const oldStartLabel = startQuery;
     setCustomStart(destination);
@@ -1508,6 +1757,61 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
       window.removeEventListener('offline', handleOffline);
     };
   }, []);
+
+  // Restore queued reports immediately after a reload while offline. They remain
+  // visibly marked as local/pending until the server acknowledges them.
+  useEffect(() => {
+    let cancelled = false;
+    void listPendingReports().then((pending) => {
+      if (cancelled || !pending.length) return;
+      const optimisticReports: Report[] = pending.map((item) => ({
+        id: `pending:${item.clientReportId}`,
+        type: item.type,
+        location: item.location,
+        photo_url: null,
+        reported_at: new Date(item.createdAt).toISOString(),
+        expires_at: new Date(item.createdAt + 30 * 60 * 1000).toISOString(),
+        reporter_id: 'anonymous',
+        confirmations: 0,
+        dismissals: 0,
+        confidence: 0.25,
+      }));
+      setReports((previous) => {
+        const ids = new Set(previous.map((item) => item.id));
+        return [...optimisticReports.filter((item) => !ids.has(item.id)), ...previous];
+      });
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!isOnline) return;
+    let cancelled = false;
+    const syncPendingReports = async () => {
+      const pending = await listPendingReports();
+      for (const item of pending) {
+        if (cancelled || !navigator.onLine) break;
+        // Road reports are short-lived. Do not replay an incident that sat in
+        // offline storage beyond its 30-minute validity window.
+        if (Date.now() - item.createdAt > 30 * 60 * 1000) {
+          await removePendingReport(item.clientReportId);
+          setReports((previous) => previous.filter((entry) => entry.id !== `pending:${item.clientReportId}`));
+          continue;
+        }
+        try {
+          const report = await createReport(item.type, item.location, undefined, undefined, item.clientReportId);
+          if (cancelled) return;
+          setReports((previous) => [report, ...previous.filter((entry) => entry.id !== `pending:${item.clientReportId}` && entry.id !== report.id)]);
+          await removePendingReport(item.clientReportId);
+        } catch {
+          // Keep the item for a later online event; the server deduplicates by clientReportId.
+          break;
+        }
+      }
+    };
+    void syncPendingReports();
+    return () => { cancelled = true; };
+  }, [isOnline]);
 
   const loadNearbyData = async (location: Location) => {
     if (!isOnline) return;
@@ -1533,20 +1837,22 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   };
 
   useEffect(() => {
-    if (!userLocation || !isOnline) return;
+    if (!isOnline) return;
     let cancelled = false;
     const refreshParkedCars = async () => {
+      const location = userLocationRef.current;
+      if (!location) return;
       try {
-        const cars = await getParkedCars(userLocation, 1600);
+        const cars = await getParkedCars(location, 1600);
         if (!cancelled) setParkedCars(cars);
       } catch {
         // Parking remains usable from the last known snapshot if the network blips.
       }
     };
-    refreshParkedCars();
+    void refreshParkedCars();
     const timer = window.setInterval(refreshParkedCars, 30000);
     return () => { cancelled = true; window.clearInterval(timer); };
-  }, [userLocation?.lat, userLocation?.lng, isOnline]);
+  }, [isOnline]);
 
   const loadRoute = async (from: Location, to: Location, preserveNavigation = false) => {
     const requestId = ++routeRequestIdRef.current;
@@ -1659,7 +1965,13 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
       if (!hasUsableRoute) {
         console.error('Error loading route:', error);
         if (keepSession) dispatchNavigation({ type: 'REROUTE_FAILED' });
-        setRouteError(error instanceof Error ? error.message : 'We could not build this route. Check the locations and try again.');
+        setRouteError(
+        error instanceof Error && /network error|timeout|failed to fetch/i.test(error.message)
+          ? 'The routing service could not be reached. Check your connection and try again.'
+          : error instanceof Error && error.message.trim()
+            ? error.message
+            : 'We could not build this route. Check the locations and try again.'
+      );
       } else {
         setInteractionToast('Using your local route while live routing is unavailable.');
       }
@@ -1667,7 +1979,14 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
     }
   };
 
-  const upcomingManeuver = activeManeuver ?? maneuverDistances[maneuverIndex]?.maneuver ?? null;
+  const firstDriverManeuverIndex = useMemo(
+    () => maneuverDistances.findIndex(({ maneuver }) => !isSyntheticManeuver(maneuver)),
+    [maneuverDistances]
+  );
+  const displayManeuverIndex = maneuverIndex >= 0 && !isSyntheticManeuver(maneuverDistances[maneuverIndex]?.maneuver)
+    ? maneuverIndex
+    : firstDriverManeuverIndex;
+  const upcomingManeuver = activeManeuver ?? maneuverDistances[displayManeuverIndex]?.maneuver ?? null;
   const upcomingRemainingM = activeManeuverRemainingM ?? (upcomingManeuver && userLocation && routePolyline.length >= 2
     ? (() => {
         const u = projectOntoPolyline(userLocation, routePolyline);
@@ -1675,12 +1994,13 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
         return u && m ? Math.max(0, Math.round(m.distanceAlongMeters - u.distanceAlongMeters)) : null;
       })()
     : null);
-  const progressRatio = route?.distance_meters && userLocation && routePolyline.length >= 2
-    ? Math.min(1, Math.max(0, (projectOntoPolyline(userLocation, routePolyline)?.distanceAlongMeters ?? 0) / route.distance_meters))
-    : 0;
-  const routeProgressMeters = route?.distance_meters && userLocation && routePolyline.length >= 2
+  const rustTracking = navigationEngineSnapshot.rustRouteTracking;
+  const routeProgressMeters = rustTracking?.progressMeters ?? (route?.distance_meters && userLocation && routePolyline.length >= 2
     ? (projectOntoPolyline(userLocation, routePolyline)?.distanceAlongMeters ?? null)
-    : null;
+    : null);
+  const progressRatio = route?.distance_meters
+    ? Math.min(1, Math.max(0, (routeProgressMeters ?? 0) / route.distance_meters))
+    : 0;
   const navigationEta = estimateNavigationEta(
     routeProgressMeters,
     route?.distance_meters ?? null,
@@ -1700,6 +2020,12 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   }, [upcomingManeuver, userLocation, routePolyline]);
 
   const routeRisk = useMemo(() => routeRiskSummary(route, [...reports, ...liveTraffic]), [route, reports, liveTraffic, hazardRefreshAt]);
+  // During active driving the route and next maneuver are the visual truth.
+  // Persistent parking/billboard/report pins turn the map into a dashboard, so
+  // keep those layers for planning and reserve the live map for the few things
+  // the driver actually needs. Safety information remains available through
+  // routeRisk and the cockpit.
+  const visibleMapReports = useMemo(() => navigationStarted ? [] : reports, [navigationStarted, reports]);
   const spatialCue = useMemo(() => {
     const spatial = navigationEngineSnapshot.spatialIntelligence;
     const guidance = navigationEngineSnapshot.spatialGuidance;
@@ -1719,12 +2045,38 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
         return null;
     }
   }, [navigationEngineSnapshot.spatialGuidance, navigationEngineSnapshot.spatialIntelligence, navigationStarted]);
+  useEffect(() => {
+    if (!navigationStarted || !userLocation) {
+      setProductIntelligence(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const routeLocations = route?.segments.flatMap((segment) => segment.coords.map((point) => ({ lat: point.lat, lng: point.lng }))).filter((point) => Number.isFinite(point.lat) && Number.isFinite(point.lng)).slice(0, 900) ?? [];
+      const payload = buildProductIntelligenceRequest(
+        navigationEngineSnapshot,
+        userLocation,
+        activeManeuver,
+        destinationParkingLots.length ? destinationParkingLots : parkingLots,
+        billboards,
+        routeLocations,
+      );
+      void getNavigationProductIntelligence(payload)
+        .then((result) => { if (!cancelled) setProductIntelligence(result); })
+        .catch(() => { /* local Rust/TS intelligence remains authoritative on transient API loss */ });
+    }, 250);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [navigationStarted, userLocation?.lat, userLocation?.lng, activeManeuver?.instruction, activeManeuver?.location.lat, activeManeuver?.location.lng, navigationEngineSnapshot.rustRouteTracking?.nextManeuverDistanceMeters, navigationEngineSnapshot.currentLane?.laneIndex, navigationEngineSnapshot.spatialIntelligence.laneIntelligence.laneAlignment, navigationEngineSnapshot.worldContext.reportsNearby, navigationEngineSnapshot.worldContext.trafficNearby, destinationParkingLots, parkingLots, billboards, route]);
+
   const handleMapClick = (e: L.LeafletMouseEvent) => {
     const newDest: Location = {
       lat: e.latlng.lat,
       lng: e.latlng.lng,
     };
+    resetRouteForDestinationChange();
+    setSelectedParkingLotId(null);
     setDestination(newDest);
+    setSearchQuery('Pinned destination');
     setShowSearchResults(false);
   };
 
@@ -1758,17 +2110,17 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
   const selectedRouteGraph = useMemo(() => route ? buildRouteIntelligenceGraph(route, selectedRouteIndex, sceneContext, routeCommunityIntelligence, selectedRouteProfile, upcomingRemainingM) : null, [route, selectedRouteIndex, sceneContext, routeCommunityIntelligence, selectedRouteProfile, upcomingRemainingM]);
 
   const navigationConnectivityLabel = !isOnline
-    ? 'OFFLINE MODE'
+    ? 'Offline'
     : gpsStatus === 'lost'
-      ? 'GPS SIGNAL LOST'
+      ? 'GPS unavailable'
       : gpsStatus === 'weak'
-        ? 'WEAK GPS'
+        ? 'Locating…'
         : navigationStarted
-          ? 'LIVE NAVIGATION'
-          : 'READY';
+          ? 'GPS'
+          : 'Ready';
 
   return (
-    <div className={`navigation-view ${splitView ? 'split-view' : ''}`}>
+    <div className={`navigation-view ${navigationStarted ? 'is-driving' : ''} ${splitView ? 'split-view is-immersive' : ''}`}>
       {/* Left Pane: 2D Map */}
       <div className="map-pane">
         {!isOnline && (
@@ -1801,17 +2153,24 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
             {navigationPhase === 'arrived' && <><i /><span className="is-active"><b>✓</b> Arrived</span></>}
           </div>
         )}
-        <div className={`gps-status gps-status--${gpsStatus}`} role="status" aria-live="polite">
-          <span className="gps-status-dot" />
-          {navigationConnectivityLabel}
-        {navigationStarted && <span className={`navigation-health navigation-health-${navigationHealth.gps}`} aria-label={`GPS ${navigationHealth.gps}`}>{navigationHealth.gps === 'good' ? 'GPS ready' : navigationHealth.gps === 'weak' ? 'GPS weak' : 'GPS reacquiring'}</span>}
-        </div>
+        {(!navigationStarted || gpsStatus !== 'good') && (
+          <div className={`gps-status gps-status--${gpsStatus}`} role="status" aria-live="polite">
+            <span className="gps-status-dot" />
+            {gpsStatusMessage ?? navigationConnectivityLabel}
+          </div>
+        )}
         {navigationStarted && navigationPhase !== 'arrived' && (
           <div className="nav-cockpit" aria-live="polite">
             <div className="nav-cockpit-header">
               <div className="nav-cockpit-live"><span /> LIVE</div>
-              <div className="nav-cockpit-destination">{searchQuery || 'Active trip'} <span>·</span> {navigationHealth.gps === 'good' ? 'GPS locked' : 'Reacquiring GPS'}</div>
-              <button type="button" className="nav-cockpit-more" aria-label="Navigation options">•••</button>
+              <div className="nav-cockpit-destination">{searchQuery || 'Active trip'}</div>
+              <button
+                type="button"
+                className="nav-cockpit-more"
+                aria-label="Navigation options"
+                aria-expanded={showNavigationOptions}
+                onClick={() => setShowNavigationOptions((open) => !open)}
+              >•••</button>
             </div>
 
             <div className={`nav-cockpit-main ${navigationPhase === 'rerouting' ? 'is-rerouting' : ''}`}>
@@ -1819,9 +2178,9 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
                 <span>{navigationPhase === 'rerouting' ? '↻' : (upcomingManeuver?.modifier?.includes('left') ? '↖' : upcomingManeuver?.modifier?.includes('right') ? '↗' : upcomingManeuver?.modifier === 'uturn' ? '↩' : '↑')}</span>
               </div>
               <div className="nav-cockpit-turn-copy">
-                <div className="nav-cockpit-distance">{upcomingRemainingM != null ? `${upcomingRemainingM} m` : '—'}</div>
+                <div className="nav-cockpit-distance">{upcomingRemainingM != null ? (driverInstruction(upcomingManeuver) === 'Start driving' ? 'Now' : `${upcomingRemainingM} m`) : '—'}</div>
                 <div className="nav-cockpit-kicker">{navigationPhase === 'rerouting' ? 'RECALCULATING YOUR ROUTE' : 'NEXT MANEUVER'}</div>
-                <div className="nav-cockpit-instruction">{upcomingManeuver?.instruction ?? 'Continue on your route'}</div>
+                <div className="nav-cockpit-instruction">{driverInstruction(upcomingManeuver)}</div>
               </div>
               <div className="nav-cockpit-lanes">
                 {upcomingManeuver?.lanes?.length ? upcomingManeuver.lanes.slice(0,5).map((lane, idx) => (
@@ -1831,6 +2190,15 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
                 )) : <span className="nav-cockpit-lane is-valid">{upcomingManeuver?.modifier?.includes('left') ? '↖' : upcomingManeuver?.modifier?.includes('right') ? '↗' : '↑'}</span>}
               </div>
             </div>
+
+            {routeError && navigationStarted && (
+              <div className="nav-cockpit-route-error" role="alert">
+                <div><strong>Route update failed</strong><span>{routeError}</span></div>
+                <button type="button" onClick={() => {
+                  if (userLocation && destination) void loadRoute(userLocation, destination, true);
+                }} disabled={!userLocation || !destination}>Retry</button>
+              </div>
+            )}
 
             <div className="nav-cockpit-progress" aria-label={`${Math.round(progressRatio * 100)} percent of route completed`}><span style={{ width: `${progressRatio * 100}%` }} /></div>
 
@@ -1845,16 +2213,65 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
 
             <div className="nav-cockpit-actions">
               <button type="button" onClick={() => { if (!userLocation) return; followMapRef.current = true; mapRef.current?.flyTo([userLocation.lat, userLocation.lng], 17, { duration: .7 }); }} disabled={!userLocation} aria-label="Center on my location">◎</button>
-              <button type="button" onClick={() => setSplitView((v) => !v)} aria-label="Toggle 2D and 3D view">{splitView ? '2D' : '3D'}</button>
+              <button type="button" onClick={() => {
+                if (splitView) {
+                  immersiveManeuverRef.current = null;
+                  setSplitView(false);
+                  return;
+                }
+                const manualManeuverIndex = maneuverIndex >= 0 ? maneuverIndex : 0;
+                const manualManeuver = maneuverDistances[manualManeuverIndex]?.maneuver ?? upcomingManeuver;
+                if (!manualManeuver) {
+                  showInteractionToast('3D view becomes available when a turn preview is ready.');
+                  return;
+                }
+                immersiveDismissedManeuverRef.current = null;
+                immersiveManeuverRef.current = manualManeuverIndex;
+                setActiveManeuver(manualManeuver);
+                setSplitView(true);
+              }} aria-label="Toggle 2D and 3D view">{splitView ? '2D' : '3D'}</button>
               <button type="button" onClick={() => { const next = !voiceEnabled; setVoiceEnabled(next); try { localStorage.setItem('streept_voice_enabled', next ? '1' : '0'); } catch {} }} aria-label={voiceEnabled ? 'Mute voice guidance' : 'Enable voice guidance'}>{voiceEnabled ? '🔊' : '🔇'}</button>
               <button type="button" onClick={handleStopNavigation} className="nav-cockpit-stop">End</button>
             </div>
+            {showNavigationOptions && (
+              <div className="nav-cockpit-options" role="dialog" aria-label="Navigation options">
+                <button type="button" onClick={() => { if (!userLocation) return; followMapRef.current = true; mapRef.current?.flyTo([userLocation.lat, userLocation.lng], 17, { duration: .7 }); setShowNavigationOptions(false); }} disabled={!userLocation}>
+                  <span>◎</span><span>Center map</span>
+                </button>
+                <button type="button" onClick={() => {
+                  setShowNavigationOptions(false);
+                  if (splitView) {
+                    immersiveManeuverRef.current = null;
+                    setSplitView(false);
+                    return;
+                  }
+                  const manualManeuverIndex = maneuverIndex >= 0 ? maneuverIndex : 0;
+                  const manualManeuver = maneuverDistances[manualManeuverIndex]?.maneuver ?? upcomingManeuver;
+                  if (!manualManeuver) {
+                    showInteractionToast('3D view becomes available when a turn preview is ready.');
+                    return;
+                  }
+                  immersiveDismissedManeuverRef.current = null;
+                  immersiveManeuverRef.current = manualManeuverIndex;
+                  setActiveManeuver(manualManeuver);
+                  setSplitView(true);
+                }}>
+                  <span>{splitView ? '2D' : '3D'}</span><span>{splitView ? 'Map only' : 'Open 3D view'}</span>
+                </button>
+                <button type="button" onClick={() => { const next = !voiceEnabled; setVoiceEnabled(next); try { localStorage.setItem('streept_voice_enabled', next ? '1' : '0'); } catch {} }}>
+                  <span>{voiceEnabled ? '🔊' : '🔇'}</span><span>{voiceEnabled ? 'Mute guidance' : 'Enable guidance'}</span>
+                </button>
+                <button type="button" className="nav-cockpit-options-end" onClick={() => { setShowNavigationOptions(false); handleStopNavigation(); }}>
+                  <span>×</span><span>End navigation</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
-        <button type="button" className="theme-toggle nav-theme-toggle" onClick={onToggleTheme} title="Toggle light/dark">
+        <button type="button" className="theme-toggle nav-theme-toggle" onClick={onToggleTheme} aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'} title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
           {theme === 'dark' ? '☀️' : '🌙'}
         </button>
-        {!navigationStarted && !destination && (
+        {!navigationStarted && !destination && !showSearchResults && (
           <section className="home-command-center" aria-label="Trip planning">
             <div className="home-command-head">
               <div>
@@ -1904,7 +2321,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
             )}
           </section>
         )}
-        <div className="trip-search">
+        <div className={`trip-search ${!navigationStarted && !destination && !showSearchResults ? 'is-home-idle' : ''}`}>
           <div className="trip-search-fields">
             <div className="trip-search-field-group">
               <span className="trip-search-icon trip-search-icon-start" aria-hidden="true" />
@@ -2078,7 +2495,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
             })}
           </div>
         )}
-        {destination && !navigationStarted && (customStart || userLocation) && (
+        {destination && !navigationStarted && !routePreviewFocused && (customStart || userLocation) && (
           <section className="destination-command-center" aria-label="Trip intelligence">
             <div className="destination-command-head">
               <div className="destination-command-title">
@@ -2095,7 +2512,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
                   <strong>{route.duration_seconds != null ? Math.max(1, Math.round(route.duration_seconds / 60)) : '—'}</strong>
                   <span>min</span>
                 </div>
-                <div><strong>{route.distance_meters != null ? (route.distance_meters / 1609.344).toFixed(1) : '—'}</strong><span>mi</span></div>
+                <div><strong>{formatTripDistance(route.distance_meters)}</strong><span>distance</span></div>
                 <div><strong>{routeRisk.count}</strong><span>{routeRisk.count === 1 ? 'alert' : 'alerts'}</span></div>
                 <div className="destination-route-arrival"><strong>{route.duration_seconds != null ? new Date(Date.now() + route.duration_seconds * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '—'}</strong><span>arrival</span></div>
               </div>
@@ -2196,12 +2613,12 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
             {route && !routeError ? (
               <div className="start-navigation-metrics">
                 <div><strong>{route.duration_seconds != null ? Math.max(1, Math.round(route.duration_seconds / 60)) : '--'}</strong><span>min</span></div>
-                <div><strong>{route.distance_meters != null ? (route.distance_meters / 1609.344).toFixed(1) : '--'}</strong><span>mi</span></div>
+                <div><strong>{formatTripDistance(route.distance_meters)}</strong><span>distance</span></div>
                 <div><strong>{routeRisk.count}</strong><span>{routeRisk.count === 1 ? 'road alert' : 'road alerts'}</span></div>
               </div>
             ) : (
               <div className={`start-navigation-status ${routeError ? 'is-error' : ''}`}>
-                <span>{routeError ?? 'Finding the best drivable route…'}</span>
+                <span>{routeError ? (/status code 5\d\d|502|503|504/i.test(routeError) ? 'Routing is temporarily unavailable. Your trip has not started.' : routeError) : 'Finding the best drivable route…'}</span>
                 {routeError && (customStart || userLocation) && destination && (
                   <button
                     type="button"
@@ -2214,18 +2631,35 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
               </div>
             )}
             <div className="start-navigation-actions">
-              <button type="button" className="start-navigation-secondary" onClick={() => setRoutePreviewFocused((v) => !v)}>
-                {routePreviewFocused ? 'Route details' : 'Hide details'}
-              </button>
               <button
                 type="button"
-                className="start-navigation-button"
-                onClick={handleStartNavigation}
-                disabled={!route || !!routeError}
+                className="start-navigation-secondary"
+                onClick={() => setRoutePreviewFocused((v) => !v)}
+                aria-expanded={!routePreviewFocused}
               >
-                <span className="start-navigation-button-icon">➤</span>
-                <span>Enter navigation</span>
+                {routePreviewFocused ? 'Trip details' : 'Hide details'}
               </button>
+              {routeError ? (
+                <button
+                  type="button"
+                  className="start-navigation-button start-navigation-retry"
+                  onClick={() => { if (destination && (customStart || userLocation)) void loadRoute(customStart ?? userLocation!, destination); }}
+                  disabled={!destination || !(customStart || userLocation)}
+                >
+                  <span className="start-navigation-button-icon">↻</span>
+                  <span>Try route again</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="start-navigation-button"
+                  onClick={handleStartNavigation}
+                  disabled={!route}
+                >
+                  <span className="start-navigation-button-icon">➤</span>
+                  <span>{route ? 'Start navigation' : 'Preparing route…'}</span>
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -2273,6 +2707,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
           ref={mapRef}
           center={userLocation ? [userLocation.lat, userLocation.lng] : [37.7749, -122.4194]}
           zoom={13}
+          zoomControl={false}
           style={{ height: '100%', width: '100%' }}
         >
           <TileLayer
@@ -2333,7 +2768,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
                 </React.Fragment>
               );
             })}
-          {showReportsLayer && reports.map((report) => {
+          {showReportsLayer && visibleMapReports.map((report) => {
             const meta = REPORT_TYPE_META[report.type] ?? { label: report.type, emoji: '📍' };
             return (
               <Marker
@@ -2360,80 +2795,33 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
               </Marker>
             );
           })}
-          {billboards.map((billboard) => {
+          {showBillboardsLayer && !navigationStarted && billboardInventory.map((billboard) => {
             const loc = billboard.location as Location;
-            const isMine = billboard.purchased_by === currentUserId;
-            const isFormOpen = billboardFormId === billboard.id;
+            const isDemo = billboard.id.startsWith('demo-billboard-');
+            const kind = billboardKindFor(billboard.id);
+            const isSelected = selectedBillboardId === billboard.id;
             return (
               <Marker
                 key={billboard.id}
                 position={[loc.lat, loc.lng]}
                 icon={L.divIcon({
-                  html: `<div class="billboard-marker">📢</div>`,
+                  html: `<div class="billboard-marker ${isDemo ? 'billboard-marker--demo' : ''} ${isSelected ? 'billboard-marker--selected' : ''}"><span>▰</span></div>`,
                   className: '',
-                  iconSize: [28, 28],
+                  iconSize: [30, 30],
+                  iconAnchor: [15, 15],
                 })}
+                eventHandlers={{ click: () => { setSelectedBillboardId(billboard.id); } }}
               >
-                <Popup minWidth={220}>
-                  <div>
-                    {billboard.is_purchased && billboard.ad_image_url ? (
-                      <div>
-                        <img
-                          src={billboard.ad_image_url}
-                          alt="Advertisement"
-                          style={{ width: '100%', maxHeight: 100, objectFit: 'cover', cursor: 'pointer' }}
-                          onClick={() => handleBillboardAdClick(billboard)}
-                        />
-                        <p style={{ fontSize: 12, color: '#666' }}>
-                          {billboard.click_count} click{billboard.click_count === 1 ? '' : 's'}
-                          {billboard.display_end &&
-                            ` · live until ${new Date(billboard.display_end).toLocaleString()}`}
-                        </p>
-                        {isMine && <p style={{ fontSize: 12 }}>Your test ad is live on Streept.</p>}
-                      </div>
-                    ) : isFormOpen ? (
-                      <div className="billboard-form">
-                        <div className="billboard-form-title">Publish on this billboard</div>
-                        <div className="billboard-form-badge">FREE BETA · LIVE IMMEDIATELY</div>
-                        <input
-                          type="text"
-                          placeholder="Ad image URL (https://…)"
-                          value={billboardFormAdImage}
-                          onChange={(e) => setBillboardFormAdImage(e.target.value)}
-                        />
-                        <input
-                          type="text"
-                          placeholder="Ad target URL (https://…)"
-                          value={billboardFormAdTarget}
-                          onChange={(e) => setBillboardFormAdTarget(e.target.value)}
-                        />
-                        <select
-                          value={billboardFormDurationHours}
-                          onChange={(e) => setBillboardFormDurationHours(Number(e.target.value))}
-                        >
-                          <option value={24}>24 hours</option>
-                          <option value={24 * 7}>7 days</option>
-                          <option value={24 * 30}>30 days (max)</option>
-                        </select>
-                        {billboardError && <p className="billboard-form-error">{billboardError}</p>}
-                        <button onClick={handlePurchaseBillboard} disabled={billboardSubmitting}>
-                          {billboardSubmitting ? 'Publishing...' : 'Publish ad — free'}
-                        </button>
-                        <button onClick={() => setBillboardFormId(null)}>Cancel</button>
-                      </div>
-                    ) : (
-                      <div>
-                        <p><strong>Free beta ad space</strong></p>
-                        <p className="billboard-beta-copy">Publish a test ad here for free. No payment or advertiser account required.</p>
-                        <button onClick={() => openBillboardForm(billboard)}>Publish an ad</button>
-                      </div>
-                    )}
+                <Popup minWidth={200}>
+                  <div className="billboard-map-card billboard-coming-soon-card">
+                    <strong>{kind}</strong>
+                    <span className="billboard-coming-soon">Coming soon</span>
                   </div>
                 </Popup>
               </Marker>
             );
           })}
-          {parkingOnly && parkedCars.map((car) => (
+          {!navigationStarted && parkingOnly && parkedCars.map((car) => (
             <Marker
               key={`parked-car-${car.id}`}
               position={[car.location.lat, car.location.lng]}
@@ -2453,7 +2841,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
               </Popup>
             </Marker>
           ))}
-          {parkingOnly && parkingLots.map((lot) => {
+          {!navigationStarted && parkingOnly && parkingLots.map((lot) => {
             const loc = lot.location as Location;
             const ratio = lot.total_spaces > 0 ? lot.occupied_spaces / lot.total_spaces : 0;
             const status = ratio >= 1 ? 'full' : ratio >= .82 ? 'busy' : ratio >= .55 ? 'moderate' : 'open';
@@ -2487,14 +2875,16 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
             );
           })}
         </MapContainer>
-        <div className="map-intelligence-strip" aria-label="Live map intelligence">
-          <div className="map-intelligence-live"><span />LIVE MAP</div>
-          <div className="map-intelligence-items">
-            <span><b>{reports.length}</b> reports</span>
-            <span><b>{parkingLots.length}</b> parking lots</span>
-            <span><b>{liveTrafficVehicles.length}</b> traffic signals</span>
+        {!navigationStarted && (
+          <div className="map-intelligence-strip" aria-label="Live map intelligence">
+            <div className="map-intelligence-live"><span />LIVE MAP</div>
+            <div className="map-intelligence-items">
+              <span><b>{reports.length}</b> reports</span>
+              <span><b>{parkingLots.length}</b> parking lots</span>
+              <span><b>{liveTrafficVehicles.length}</b> traffic signals</span>
+            </div>
           </div>
-        </div>
+        )}
         {userLocation && (
           <div className="map-location-control">
             <button
@@ -2523,18 +2913,37 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
           <button className={`map-utility-button ${showLayersPanel ? 'is-active' : ''}`} onClick={() => setShowLayersPanel(v => !v)} aria-label="Map layers">
             <span>≋</span><small>Layers</small>
           </button>
+          <button className={`map-utility-button map-utility-button--billboards ${showBillboardsLayer ? 'is-active' : ''}`} onClick={() => { const enabled = !showBillboardsLayer; setShowBillboardsLayer(enabled); if (enabled && userLocation && mapRef.current) mapRef.current.flyTo([userLocation.lat, userLocation.lng], Math.max(mapRef.current.getZoom(), 16), { duration: 0.65 }); }} aria-label="Toggle billboards on map" aria-pressed={showBillboardsLayer}>
+            <span>▰</span><small>Billboards</small>
+          </button>
+          <button className={`map-utility-button map-utility-button--advertise ${showAdvertisingStudio ? 'is-active' : ''}`} onClick={() => setShowAdvertisingStudio(true)} aria-label="Advertise on Streept">
+            <span>▣</span><small>Advertise</small>
+          </button>
         </div>
         {showLayersPanel && (
           <div className="map-layer-panel">
             <div><strong>Map layers</strong><button onClick={() => setShowLayersPanel(false)}>×</button></div>
+            <label><span><i className="layer-swatch layer-swatch--billboard" />Billboards</span><input type="checkbox" checked={showBillboardsLayer} onChange={(e) => { const enabled = e.target.checked; setShowBillboardsLayer(enabled); if (enabled && userLocation && mapRef.current) mapRef.current.flyTo([userLocation.lat, userLocation.lng], Math.max(mapRef.current.getZoom(), 16), { duration: 0.65 }); }} /></label>
             <label><span><i className="layer-swatch layer-swatch--parking" />Parking</span><input type="checkbox" checked={parkingOnly} onChange={(e) => setParkingOnly(e.target.checked)} /></label>
             <label><span><i className="layer-swatch layer-swatch--reports" />Road reports</span><input type="checkbox" checked={showReportsLayer} onChange={(e) => setShowReportsLayer(e.target.checked)} /></label>
             <label><span><i className="layer-swatch layer-swatch--traffic" />Live traffic</span><input type="checkbox" checked={showTrafficLayer} onChange={(e) => setShowTrafficLayer(e.target.checked)} /></label>
             <div className="map-layer-legend">
+              <span><i className="map-legend-dot map-legend-dot--billboard" />Billboard</span>
               <span><i className="map-legend-line map-legend-line--route" />Route</span>
               <span><i className="map-legend-dot map-legend-dot--traffic" />Slow traffic</span>
               <span><i className="map-legend-dot map-legend-dot--report" />Incident</span>
             </div>
+          </div>
+        )}
+        {showAdvertisingStudio && (
+          <div className="advertising-studio-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setShowAdvertisingStudio(false); }}>
+            <section className="advertising-studio advertising-studio--expanded advertising-studio--coming-soon" role="dialog" aria-modal="true" aria-labelledby="advertising-studio-title">
+              <header className="advertising-studio-header">
+                <div><span className="eyebrow">STREEPT BUSINESS SHOWCASE</span><h2 id="advertising-studio-title">Advertising Studio</h2><p>Coming soon</p></div>
+                <button type="button" aria-label="Close Advertising Studio" onClick={() => setShowAdvertisingStudio(false)}>×</button>
+              </header>
+              <div className="advertising-coming-soon-message">Coming soon</div>
+            </section>
           </div>
         )}
         {showParkingPanel && (
@@ -2544,12 +2953,20 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
               <button onClick={() => setShowParkingPanel(false)}>×</button>
             </div>
             <div className="parking-discovery-stats"><span><b>{parkingLots.length}</b> lots</span><span><b>{parkedCars.length}</b> cars seen</span></div>
-            <div className="parking-discovery-list">
-              {parkingLots.slice().sort((a,b) => (a.occupied_spaces / Math.max(1,a.total_spaces)) - (b.occupied_spaces / Math.max(1,b.total_spaces))).slice(0,4).map((lot) => {
-                const free = Math.max(0, lot.total_spaces - lot.occupied_spaces);
-                return <button key={lot.id} onClick={() => { mapRef.current?.flyTo([lot.location.lat, lot.location.lng], 17, { duration: .7 }); setShowParkingPanel(false); }}><span className="parking-mini-icon">P</span><span className="parking-mini-copy"><strong>{lot.name ?? 'Parking lot'}</strong><small>{free > 0 ? `${free} spaces likely available` : 'Looks full'} · {lot.occupied_spaces}/{lot.total_spaces}</small></span><span className="parking-mini-arrow">›</span></button>;
-              })}
-            </div>
+            {parkingLots.length > 0 ? (
+              <div className="parking-discovery-list">
+                {parkingLots.slice().sort((a,b) => (a.occupied_spaces / Math.max(1,a.total_spaces)) - (b.occupied_spaces / Math.max(1,b.total_spaces))).slice(0,4).map((lot) => {
+                  const free = Math.max(0, lot.total_spaces - lot.occupied_spaces);
+                  return <button key={lot.id} onClick={() => { mapRef.current?.flyTo([lot.location.lat, lot.location.lng], 17, { duration: .7 }); setShowParkingPanel(false); }}><span className="parking-mini-icon">P</span><span className="parking-mini-copy"><strong>{lot.name ?? 'Parking lot'}</strong><small>{free > 0 ? `${free} spaces likely available` : 'Looks full'} · {lot.occupied_spaces}/{lot.total_spaces}</small></span><span className="parking-mini-arrow">›</span></button>;
+                })}
+              </div>
+            ) : (
+              <div className="parking-empty-state">
+                <span className="parking-empty-icon">P</span>
+                <strong>No live parking data nearby yet</strong>
+                <p>We’ll show lots here when Streept has parking information for this area. Availability is not currently verified.</p>
+              </div>
+            )}
           </div>
         )}
 
@@ -2560,7 +2977,7 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
                 <button
                   key={type}
                   onClick={() => handleCreateReport(type)}
-                  disabled={reportSubmitting || !userLocation}
+                  disabled={!userLocation}
                 >
                   {meta.emoji} {meta.label}
                 </button>
@@ -2611,12 +3028,13 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
             </div>
           </div>
         )}
+        <StreeptCopilotCard intelligence={productIntelligence} />
         <div className="navigation-instructions">
           <h3>Turn-by-Turn</h3>
           {activeManeuver && activeManeuverRemainingM !== null ? (
             <div>
               <p>
-                <strong>{activeManeuver.instruction}</strong>
+                <strong>{driverInstruction(activeManeuver)}</strong>
               </p>
               <p>In {activeManeuverRemainingM} m</p>
               {activeManeuver.lanes && activeManeuver.lanes.length > 0 && (
@@ -2661,6 +3079,15 @@ const NavigationView: React.FC<NavigationViewProps> = ({ currentUserId, theme, o
           sceneContext={sceneContext}
           billboards={billboards}
           navigationSnapshot={navigationEngineSnapshot}
+          voiceEnabled={voiceEnabled}
+          onToggleVoice={() => { const next = !voiceEnabled; setVoiceEnabled(next); try { localStorage.setItem('streept_voice_enabled', next ? '1' : '0'); } catch {} }}
+          onExit={() => {
+            const dismissedIndex = activeManeuver ? Math.max(0, maneuverDistances.findIndex((item) => item.maneuver === activeManeuver)) : (maneuverIndex >= 0 ? maneuverIndex : 0);
+            immersiveManeuverRef.current = null;
+            immersiveDismissedManeuverRef.current = dismissedIndex;
+            setSplitView(false);
+            setActiveManeuver(null);
+          }}
         />
       </div>
 

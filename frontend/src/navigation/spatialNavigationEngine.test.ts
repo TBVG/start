@@ -11,8 +11,28 @@ const route: Route3DHighlight = {
 };
 
 describe('spatialNavigationEngine', () => {
+  it('does not request immersive mode when the scene has no road geometry', () => {
+    const route: any = {
+      distance_meters: 1200, duration_seconds: 180,
+      maneuvers: [{ type: 'turn', modifier: 'right', location: { lat: 0.002, lng: 0 }, instruction: 'Turn right', is_complex: true, lanes: [] }],
+      segments: [{ coords: [{ lat: 0, lng: 0 }, { lat: 0.002, lng: 0 }] }],
+    };
+    const plan = buildSpatialNavigationPlan({
+      route, userLocation: { lat: 0, lng: 0 }, speedMps: 10,
+      scene: { roads: [], buildings: [], junctions: [], lanes: [] } as any,
+      snapshot: { health: { confidence: 1 } } as any,
+    });
+    expect(plan.presentation).not.toBe('immersive');
+  });
+
   it('selects the upcoming maneuver and enters immersive mode near a complex turn', () => {
-    const plan = buildSpatialNavigationPlan({ route, userLocation: { lat: 20.00045, lng: 73 }, speedMps: 10 });
+    const plan = buildSpatialNavigationPlan({
+      route, userLocation: { lat: 20.00045, lng: 73 }, speedMps: 10,
+      scene: {
+        roads: [{ geometry: [{ lat: 20, lng: 73 }, { lat: 20.0005, lng: 73 }, { lat: 20.001, lng: 73 }] }],
+        buildings: [], junctions: [], lanes: [],
+      } as any,
+    });
     expect(plan.maneuver?.instruction).toBe('Turn right');
     expect(plan.distanceToManeuverMeters).not.toBeNull();
     expect(plan.presentation).toBe('immersive');

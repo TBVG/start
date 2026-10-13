@@ -10,6 +10,7 @@ Write-Host "npm:  $(npm --version)"
 
 Write-Host '`n[0/5] Verifying Rust-first module structure...' -ForegroundColor Yellow
 & (Join-Path $PSScriptRoot 'verify-rust-structure.ps1')
+& (Join-Path $PSScriptRoot 'verify-r9-invariants.ps1')
 
 if (Get-Command tsc -ErrorAction SilentlyContinue) {
   Write-Host '`n[1/5] Verifying dependency-independent navigation core...' -ForegroundColor Yellow

@@ -26,8 +26,13 @@ const ArOverlay: React.FC<ArOverlayProps> = ({ userLocation, targetLocation, tar
     let stream: MediaStream | null = null;
     let cancelled = false;
 
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('This browser does not expose camera access. AR view requires a camera-capable browser over HTTPS.');
+      return;
+    }
+
     navigator.mediaDevices
-      ?.getUserMedia({ video: { facingMode: 'environment' } })
+      .getUserMedia({ video: { facingMode: 'environment' } })
       .then((s) => {
         if (cancelled) {
           s.getTracks().forEach((t) => t.stop());

@@ -9,6 +9,8 @@ for f in frontend/src/navigation/spatialMemory.ts frontend/src/navigation/routeD
 echo "[3/5] Checking database migrations..."
 test -f backend/migrations/003_spatial_observation_ledger.sql
 test -f backend/migrations/004_spatial_observation_retention.sql
+test -f backend/migrations/006_idempotent_community_reports.sql
+test -f frontend/src/navigation/offlineReportQueue.ts
 echo "[4/5] Checking frontend manifest..."
 test -f frontend/package.json
 echo "[5/5] Checking release docs..."

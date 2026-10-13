@@ -17,14 +17,17 @@
   "devDependencies": {
     "@vitejs/plugin-react": "4.2.1",
     "vite": "5.0.7",
-    "vitest": "2.1.4"
+    "vitest": "2.1.4",
+    "@playwright/test": "^1.56.1"
   },
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "test:all": "npm test && npm run build"
+    "test:all": "npm test && npm run build",
+    "test:e2e": "playwright test",
+    "test:e2e:report": "playwright show-report"
   },
   "engines": {
     "node": ">=22.0.0 <23"

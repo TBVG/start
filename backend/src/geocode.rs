@@ -1,8 +1,8 @@
-use axum::{extract::Query, http::StatusCode, response::Json};
+use axum::{extract::{Query, State}, http::StatusCode, response::Json};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::{Mutex, OnceLock}, time::{Duration, Instant}};
 
-use crate::models::{ApiResponse, Location};
+use crate::{models::{ApiResponse, Location}, AppState};
 
 // Search-as-you-type is handled by Photon, which is specifically designed for
 // fast autocomplete. Results are cached so repeated typing/queries do not
@@ -74,8 +74,7 @@ fn photon_display_name(p: &PhotonProperties) -> Option<String> {
     Some(parts.join(", "))
 }
 
-async fn photon_search(query: &str, lat: Option<f64>, lng: Option<f64>) -> Result<Vec<GeocodeResult>, ()> {
-    let client = reqwest::Client::builder().timeout(PHOTON_TIMEOUT).build().map_err(|_| ())?;
+async fn photon_search(state: &AppState, query: &str, lat: Option<f64>, lng: Option<f64>) -> Result<Vec<GeocodeResult>, ()> {
 
     // Photon supports location bias, but a very strong/poorly chosen bias can
     // make a globally famous destination disappear when the driver is far
@@ -109,10 +108,11 @@ async fn photon_search(query: &str, lat: Option<f64>, lng: Option<f64>) -> Resul
     let mut seen = std::collections::HashSet::new();
 
     for params in queries {
-        let response = client
-            .get("https://photon.komoot.io/api")
+        let response = state.http_client
+            .get(&state.config.geocoder_url)
             .query(&params)
             .header("User-Agent", "Streept/0.1 (+https://streept.app)")
+            .timeout(PHOTON_TIMEOUT)
             .send().await.map_err(|_| ())?;
         if !response.status().is_success() { continue; }
 
@@ -140,17 +140,19 @@ async fn photon_search(query: &str, lat: Option<f64>, lng: Option<f64>) -> Resul
 }
 
 pub async fn geocode_search(
+    State(state): State<AppState>,
     Query(params): Query<GeocodeQuery>,
 ) -> Result<Json<ApiResponse<Vec<GeocodeResult>>>, StatusCode> {
     let query = params.q.trim();
     if query.len() < 2 { return Ok(Json(ApiResponse::success(vec![]))); }
+    if query.len() > 160 { return Err(StatusCode::BAD_REQUEST); }
     let cache_key = format!("{}|{}|{}", query.to_lowercase(), params.lat.map(|v| format!("{v:.3}")).unwrap_or_default(), params.lng.map(|v| format!("{v:.3}")).unwrap_or_default());
 
     if let Some((cached_at, results)) = cache().lock().unwrap_or_else(|p| p.into_inner()).get(&cache_key) {
         if cached_at.elapsed() < CACHE_TTL { return Ok(Json(ApiResponse::success(results.clone()))); }
     }
 
-    let results = match photon_search(query, params.lat, params.lng).await {
+    let results = match photon_search(&state, query, params.lat, params.lng).await {
         Ok(results) => results,
         Err(_) => return Err(StatusCode::BAD_GATEWAY),
     };

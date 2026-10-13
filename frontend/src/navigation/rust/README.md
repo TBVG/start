@@ -15,5 +15,6 @@ This folder is the only browser-facing bridge for Rust-owned navigation policy.
 
 The long-term performance target is an instant-first navigation runtime: persistent state, local cache hits, asynchronous enrichment and no unnecessary blocking work on the user interaction path.
 
-- `navigationSession.ts` — persistent Rust runtime session; route topology is installed once, world context is refreshed separately, and live GPS observations stay small.
+- `navigationSession.ts` — persistent Rust runtime session; route topology is installed once, world context is refreshed separately, and live GPS observations stay small. Session startup is awaited by context/step calls so the first live decision cannot race session creation.
+- Once a Rust decision arrives, the browser treats Rust as the authoritative source for spatial policy and driver-facing guidance; the older TypeScript policy is retained only as a resilience fallback when Rust is unavailable.
 - Navigation sessions are per-session locked on the backend so independent users do not serialize each other's decision work.

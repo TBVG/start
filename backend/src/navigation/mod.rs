@@ -16,3 +16,5 @@ pub use route_decision::{
     RouteDecisionProfile,
     analyze,
 };
+
+pub mod product_intelligence;

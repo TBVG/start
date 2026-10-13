@@ -45,6 +45,22 @@ export interface NavigationEngineSnapshot {
   route: Route3DHighlight | null;
   routeIndex: NavigationRouteIndex | null;
   matched: MatchedPosition | null;
+  /** Last accepted raw GPS fix. Rust must consume this, never the snapped route position. */
+  rawLocation: Location | null;
+  rustRouteTracking: {
+    nextManeuverIndex: number | null;
+    nextManeuverDistanceMeters: number | null;
+    maneuverPassed: boolean;
+    progressMeters: number;
+    distanceFromRouteMeters: number;
+    confidence: number;
+    onRoute: boolean;
+    offRoute: boolean;
+    segmentIndex: number | null;
+    distanceRemainingMeters: number | null;
+    destinationDistanceMeters: number | null;
+    arrived: boolean;
+  } | null;
   health: NavigationHealth;
   lastFixTimestampMs: number | null;
   gpsAccuracyMeters: number | null;
@@ -92,6 +108,22 @@ export interface NavigationFixResult {
   accepted: boolean;
   location: Location | null;
   matched: MatchedPosition | null;
+  /** Last accepted raw GPS fix. Rust must consume this, never the snapped route position. */
+  rawLocation: Location | null;
+  rustRouteTracking: {
+    nextManeuverIndex: number | null;
+    nextManeuverDistanceMeters: number | null;
+    maneuverPassed: boolean;
+    progressMeters: number;
+    distanceFromRouteMeters: number;
+    confidence: number;
+    onRoute: boolean;
+    offRoute: boolean;
+    segmentIndex: number | null;
+    distanceRemainingMeters: number | null;
+    destinationDistanceMeters: number | null;
+    arrived: boolean;
+  } | null;
   health: NavigationHealth;
   speedMps: number | null;
   headingDegrees: number | null;
@@ -114,6 +146,7 @@ export class NavigationEngine {
   private route: Route3DHighlight | null = null;
   private routeIndex: NavigationRouteIndex | null = null;
   private matched: MatchedPosition | null = null;
+  private rustRouteTracking: NavigationEngineSnapshot['rustRouteTracking'] = null;
   private lastFixTimestampMs: number | null = null;
   private lastFixLocation: Location | null = null;
   private gpsAccuracyMeters: number | null = null;
@@ -156,6 +189,10 @@ export class NavigationEngine {
   private communityRoadIntelligence = new Map<number, import('./spatialIntelligenceApi').RoadIntelligenceAggregate>();
   private communityPrefetchGeneration = 0;
   private communityTemporal: RoadIntelligenceTemporalBucket[] = [];
+  // Rust is authoritative for driver-facing spatial policy once a live Rust
+  // decision has been received. TypeScript keeps the local policy only as a
+  // resilience fallback while Rust is unavailable.
+  private rustPolicyActive = false;
 
   constructor(options: NavigationEngineOptions = {}) {
     this.now = options.now ?? (() => Date.now());
@@ -168,10 +205,12 @@ export class NavigationEngine {
   }
 
   setRoute(route: Route3DHighlight | null): void {
+    this.rustPolicyActive = false;
     this.route = route;
     const polyline = this.getPolyline(route);
     this.routeIndex = polyline.length >= 2 ? buildNavigationRouteIndex(polyline) : null;
     this.matched = null;
+    this.rustRouteTracking = null;
     // A route replacement is a hard topology boundary. Never carry the old
     // traversed-way history into the new route: doing so can accidentally make
     // a multi-way OSM restriction appear active on an unrelated reroute.
@@ -197,6 +236,135 @@ export class NavigationEngine {
   /** Feed live road intelligence into the canonical navigation context. The UI
    * may own the socket/polling lifecycle, but the engine remains the single
    * source for spatial decisions and never invents traffic facts. */
+  setRustPolicyActive(active: boolean): void {
+    this.rustPolicyActive = active;
+    if (!active) this.refreshSpatialIntelligence();
+  }
+
+  /** Drop stale Rust authority so local matching can immediately resume. */
+  clearRustPolicy(): void {
+    this.rustPolicyActive = false;
+    this.rustRouteTracking = null;
+    if (this.state.sessionActive) {
+      this.state = {
+        ...this.state,
+        phase: this.routeReacquire ? 'rerouting' : 'navigating',
+      };
+    }
+    this.refreshSpatialIntelligence();
+  }
+
+  /**
+   * Apply the authoritative Rust policy result to the renderer-neutral engine.
+   * GPS matching, route progress, lane observation and lifecycle state remain
+   * local; driver-facing spatial policy comes from Rust once available.
+   */
+  applyRustPolicy(decision: {
+    route_tracking: {
+      next_maneuver_index: number | null;
+      next_maneuver_distance_meters: number | null;
+      maneuver_passed: boolean;
+      matched_location: { lat: number; lng: number } | null;
+      progress_meters: number; distance_from_route_meters: number; confidence: number;
+      on_route: boolean; off_route: boolean; segment_index: number | null;
+      distance_remaining_meters: number | null; destination_distance_meters: number | null; arrived: boolean;
+    };
+    navigation_state: { phase: NavigationState['phase']; session_active: boolean };
+    spatial_intelligence: {
+      road_class: string; road_name: string | null; way_id: number | null; lane_count: number | null;
+      one_way: boolean | null; speed_limit_kph: number | null; maneuver: string;
+      maneuver_distance_meters: number | null; next_maneuver: Route3DHighlight['maneuvers'][number] | null;
+      nearby_signals: number; nearby_crossings: number; nearby_stops: number; nearby_reports: number;
+      nearby_traffic_vehicles: number;
+      hazard_intelligence: { level: string; nearby_critical_reports: number; nearby_traffic_jams: number; nearby_closed_lanes: number; confidence: number };
+      lane_intelligence: { current_lane_index: number | null; recommended_lane_indices: number[]; lane_alignment: string; lane_change_direction: string; required_lane_changes: number; confidence: number };
+      intersection_intelligence: { complexity: string; preparation_distance_meters: number; confidence: number; behavior: string };
+      confidence: number;
+    };
+    spatial_guidance: { action: string; confidence: number; priority: string; reason: string; target_speed_mps: number | null };
+    driver_decision: { action: string; priority: string; confidence: number; reason: string; target_speed_mps: number | null; lane_change_direction: string; target_lane_index: number | null };
+  }): void {
+    const spatial = decision.spatial_intelligence;
+    const action = (value: string) => value as SpatialGuidanceDecision['action'];
+    const priority = (value: string) => value as SpatialGuidanceDecision['priority'];
+    const driverAction = (value: string) => value as DriverDecision['action'];
+    const laneAlignment = (value: string) => value as SpatialIntelligenceSnapshot['laneIntelligence']['laneAlignment'];
+    const laneDirection = (value: string) => value as SpatialIntelligenceSnapshot['laneIntelligence']['laneChangeDirection'];
+
+    this.rustPolicyActive = true;
+    this.spatialIntelligence = {
+      roadClass: spatial.road_class as SpatialIntelligenceSnapshot['roadClass'],
+      roadName: spatial.road_name, wayId: spatial.way_id, laneCount: spatial.lane_count, oneWay: spatial.one_way,
+      speedLimitKph: spatial.speed_limit_kph, maneuver: spatial.maneuver as SpatialIntelligenceSnapshot['maneuver'],
+      maneuverDistanceMeters: spatial.maneuver_distance_meters, nextManeuver: spatial.next_maneuver,
+      nearbySignals: spatial.nearby_signals, nearbyCrossings: spatial.nearby_crossings, nearbyStops: spatial.nearby_stops,
+      nearbyReports: spatial.nearby_reports, nearbyTrafficVehicles: spatial.nearby_traffic_vehicles,
+      hazardIntelligence: {
+        level: spatial.hazard_intelligence.level as SpatialIntelligenceSnapshot['hazardIntelligence']['level'],
+        nearbyCriticalReports: spatial.hazard_intelligence.nearby_critical_reports,
+        nearbyTrafficJams: spatial.hazard_intelligence.nearby_traffic_jams,
+        nearbyClosedLanes: spatial.hazard_intelligence.nearby_closed_lanes,
+        confidence: spatial.hazard_intelligence.confidence,
+      },
+      laneIntelligence: {
+        currentLaneIndex: spatial.lane_intelligence.current_lane_index,
+        recommendedLaneIndices: spatial.lane_intelligence.recommended_lane_indices,
+        laneAlignment: laneAlignment(spatial.lane_intelligence.lane_alignment),
+        laneChangeDirection: laneDirection(spatial.lane_intelligence.lane_change_direction),
+        requiredLaneChanges: spatial.lane_intelligence.required_lane_changes,
+        confidence: spatial.lane_intelligence.confidence,
+      },
+      intersectionIntelligence: {
+        ...this.spatialIntelligence.intersectionIntelligence,
+        complexity: spatial.intersection_intelligence.complexity as SpatialIntelligenceSnapshot['intersectionIntelligence']['complexity'],
+        preparationDistanceMeters: spatial.intersection_intelligence.preparation_distance_meters,
+        confidence: spatial.intersection_intelligence.confidence,
+        behavior: spatial.intersection_intelligence.behavior as SpatialIntelligenceSnapshot['intersectionIntelligence']['behavior'],
+      },
+      confidence: spatial.confidence,
+    };
+    this.spatialGuidance = {
+      action: action(decision.spatial_guidance.action), confidence: decision.spatial_guidance.confidence,
+      priority: priority(decision.spatial_guidance.priority), reason: decision.spatial_guidance.reason,
+      targetSpeedMps: decision.spatial_guidance.target_speed_mps,
+    };
+    this.driverDecision = {
+      action: driverAction(decision.driver_decision.action), priority: priority(decision.driver_decision.priority),
+      confidence: decision.driver_decision.confidence, reason: decision.driver_decision.reason,
+      targetSpeedMps: decision.driver_decision.target_speed_mps,
+      laneChangeDirection: laneDirection(decision.driver_decision.lane_change_direction),
+      targetLaneIndex: decision.driver_decision.target_lane_index,
+    };
+    const tracking = decision.route_tracking;
+    this.rustRouteTracking = {
+      nextManeuverIndex: tracking.next_maneuver_index,
+      nextManeuverDistanceMeters: tracking.next_maneuver_distance_meters,
+      maneuverPassed: tracking.maneuver_passed,
+      progressMeters: tracking.progress_meters,
+      distanceFromRouteMeters: tracking.distance_from_route_meters,
+      confidence: tracking.confidence,
+      onRoute: tracking.on_route,
+      offRoute: tracking.off_route,
+      segmentIndex: tracking.segment_index,
+      distanceRemainingMeters: tracking.distance_remaining_meters,
+      destinationDistanceMeters: tracking.destination_distance_meters,
+      arrived: tracking.arrived,
+    };
+    if (tracking.matched_location) {
+      this.matched = {
+        location: tracking.matched_location,
+        rawLocation: this.lastFixLocation ?? tracking.matched_location,
+        progressMeters: tracking.progress_meters,
+        lateralMeters: tracking.distance_from_route_meters,
+        confidence: tracking.confidence,
+        onRoute: tracking.on_route,
+        segmentIndex: tracking.segment_index ?? 0,
+      };
+    }
+    const phase = decision.navigation_state.phase as NavigationState['phase'];
+    this.state = { ...this.state, phase, sessionActive: decision.navigation_state.session_active };
+  }
+
   setSpatialAmenities(parkingLots: ParkingLot[] = [], billboards: Billboard[] = []): void {
     this.parkingLots = [...parkingLots];
     this.billboards = [...billboards];
@@ -245,10 +413,12 @@ export class NavigationEngine {
         accepted: false,
         location: previous ?? this.matched?.location ?? null,
         matched: this.matched,
+        rawLocation: this.lastFixLocation,
         health: this.getHealth(),
         speedMps: this.speedMps,
         headingDegrees: this.headingDegrees,
         motionConfidence: this.motionConfidence,
+        rustRouteTracking: this.rustRouteTracking,
         currentWayId: this.currentWayId,
         waySequence: [...this.waySequence],
         restrictionStatus: evaluateRouteRestrictionTransitions(this.scene?.restrictions, this.waySequence),
@@ -314,6 +484,8 @@ export class NavigationEngine {
       accepted: true,
       location: this.matched?.location ?? input.location,
       matched: this.matched,
+      rawLocation: this.lastFixLocation,
+      rustRouteTracking: this.rustRouteTracking,
       health: this.getHealth(),
       speedMps: this.speedMps,
       headingDegrees: this.headingDegrees,
@@ -362,6 +534,8 @@ export class NavigationEngine {
       accepted: true,
       location: this.matched?.location ?? estimate.location,
       matched: this.matched,
+      rawLocation: this.lastFixLocation,
+      rustRouteTracking: this.rustRouteTracking,
       health: this.getHealth(nowMs),
       speedMps: this.speedMps,
       headingDegrees: this.headingDegrees,
@@ -388,6 +562,14 @@ export class NavigationEngine {
   }
 
   getProgress(destination: Location | null, routeDistanceMeters: number | null): NavigationProgress {
+    if (this.rustRouteTracking) {
+      return {
+        distanceRemainingMeters: this.rustRouteTracking.distanceRemainingMeters,
+        destinationDistanceMeters: this.rustRouteTracking.destinationDistanceMeters,
+        offRoute: this.rustRouteTracking.offRoute,
+        arrived: this.rustRouteTracking.arrived,
+      };
+    }
     const polyline = this.getPolyline(this.route);
     return this.matched
       ? getNavigationProgress(this.matched.location, polyline, destination, routeDistanceMeters)
@@ -408,6 +590,8 @@ export class NavigationEngine {
       route: this.route,
       routeIndex: this.routeIndex,
       matched: this.matched,
+      rawLocation: this.lastFixLocation,
+      rustRouteTracking: this.rustRouteTracking,
       health: this.getHealth(),
       lastFixTimestampMs: this.lastFixTimestampMs,
       gpsAccuracyMeters: this.gpsAccuracyMeters,
@@ -527,7 +711,7 @@ export class NavigationEngine {
     this.routeLaneStrategy = this.route?.maneuvers?.length
       ? buildRouteLaneStrategy(this.route.maneuvers, this.currentLane?.laneIndex ?? null, this.currentLane?.confidence ?? 0.5, 4)
       : { steps: [], totalLaneChanges: 0, confidence: this.currentLane?.confidence ?? 0.5 };
-    this.spatialIntelligence = deriveSpatialIntelligence(
+    const locallyDerivedSpatial = deriveSpatialIntelligence(
       this.matched?.location ?? this.lastFixLocation,
       this.route,
       this.scene,
@@ -538,6 +722,7 @@ export class NavigationEngine {
       this.currentLane?.laneIndex ?? null,
       this.plannedWaySequence,
     );
+    if (!this.rustPolicyActive) this.spatialIntelligence = locallyDerivedSpatial;
     const baseGuidance = decideSpatialGuidance(this.spatialIntelligence, this.speedMps);
     const restrictionStatus = evaluateRouteRestrictionTransitions(this.scene?.restrictions, this.waySequence);
     const maneuverOutcome = this.maneuverOutcome.update({ spatial: this.spatialIntelligence, routeGeneration: this.routeGeneration });
@@ -579,17 +764,19 @@ export class NavigationEngine {
     const predictiveRoadIntelligence = this.spatialMemory.current.confidence >= 0.45 && this.spatialMemory.current.predictedScore > this.roadIntelligence.score
       ? { ...this.roadIntelligence, score: this.spatialMemory.current.predictedScore, confidence: Math.min(this.roadIntelligence.confidence + 0.08, this.spatialMemory.current.confidence) }
       : this.roadIntelligence;
-    this.spatialGuidance = this.spatialGuidanceStability.update(
-      adaptSpatialGuidance(baseGuidance, predictiveRoadIntelligence, this.spatialIntelligence.maneuverDistanceMeters),
-      this.now(),
-    );
-    this.driverDecision = decideDriverAction({
-      spatial: this.spatialIntelligence,
-      guidance: this.spatialGuidance,
-      restrictionProhibited: restrictionStatus.prohibited,
-      restrictionConfidence: restrictionStatus.confidence,
-      routeReacquire: this.routeReacquire,
-    });
+    if (!this.rustPolicyActive) {
+      this.spatialGuidance = this.spatialGuidanceStability.update(
+        adaptSpatialGuidance(baseGuidance, predictiveRoadIntelligence, this.spatialIntelligence.maneuverDistanceMeters),
+        this.now(),
+      );
+      this.driverDecision = decideDriverAction({
+        spatial: this.spatialIntelligence,
+        guidance: this.spatialGuidance,
+        restrictionProhibited: restrictionStatus.prohibited,
+        restrictionConfidence: restrictionStatus.confidence,
+        routeReacquire: this.routeReacquire,
+      });
+    }
   }
 
   private prefetchCommunityRoadIntelligence(): void {
@@ -611,6 +798,8 @@ export class NavigationEngine {
       accepted: false,
       location: this.matched?.location ?? this.lastFixLocation,
       matched: this.matched,
+      rawLocation: this.lastFixLocation,
+      rustRouteTracking: this.rustRouteTracking,
       health: this.getHealth(),
       speedMps: this.speedMps,
       headingDegrees: this.headingDegrees,

@@ -66,10 +66,11 @@ export function buildSpatialNavigationPlan(input: {
     .filter((item) => !projection || !item.projection || item.projection.distanceAlongMeters >= projection.distanceAlongMeters - 8)
     .sort((a, b) => (a.projection?.distanceAlongMeters ?? Number.POSITIVE_INFINITY) - (b.projection?.distanceAlongMeters ?? Number.POSITIVE_INFINITY));
 
-  const selected = upcoming[0] ?? route.maneuvers[0];
-  const maneuver = selected.maneuver;
-  const distanceToManeuverMeters = projection && selected.projection
-    ? Math.max(0, selected.projection.distanceAlongMeters - projection.distanceAlongMeters)
+  const selected = upcoming[0] ?? null;
+  const maneuver = selected?.maneuver ?? route.maneuvers[0];
+  const selectedProjection = selected?.projection ?? (coords.length >= 2 ? projectOntoPolyline(maneuver.location, coords) : null);
+  const distanceToManeuverMeters = projection && selectedProjection
+    ? Math.max(0, selectedProjection.distanceAlongMeters - projection.distanceAlongMeters)
     : null;
 
   const incoming = scene?.roads?.find((road) => road.geometry.some((p) => Math.abs(p.lat - maneuver.location.lat) < 0.00035 && Math.abs(p.lng - maneuver.location.lng) < 0.00035)) ?? null;
@@ -89,10 +90,15 @@ export function buildSpatialNavigationPlan(input: {
 
   const healthConfidence = snapshot?.health.confidence ?? 1;
   const trustworthy = healthConfidence >= 0.25 && clamp(confidence?.overall ?? 0.5) >= 0.25;
+  // Immersive mode must have real scene geometry behind it. Opening Cesium
+  // with only an empty globe/route line produces the black/horizon-heavy
+  // debug-looking view that was previously exposed to drivers. A strong 2D
+  // route is always preferable to a weak 3D scene.
+  const immersiveReady = Boolean(scene?.roads?.length);
   let presentation: SpatialPresentationMode = 'map';
   let reason = 'outside-preview-window';
   if (trustworthy && distanceToManeuverMeters !== null) {
-    if (distanceToManeuverMeters <= experience.triggerDistanceMeters && experience.importance >= 0.55) {
+    if (immersiveReady && distanceToManeuverMeters <= experience.triggerDistanceMeters && experience.importance >= 0.55) {
       presentation = 'immersive';
       reason = intersection.complexity === 'complex' ? 'complex-junction-immersive' : 'high-value-maneuver-immersive';
     } else if (distanceToManeuverMeters <= experience.preloadDistanceMeters) {

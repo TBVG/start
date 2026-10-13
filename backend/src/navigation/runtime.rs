@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{Location, Maneuver, Route3DHighlight, SceneContext, SceneRoad};
 use super::geometry::point_to_polyline_distance_meters;
+use crate::spatial_graph::SpatialGraphContext;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NavigationDecisionRequest {
@@ -16,18 +17,27 @@ pub struct NavigationDecisionRequest {
     pub route: Option<Route3DHighlight>,
     pub scene: Option<SceneContext>,
     pub current_way_id: Option<i64>,
+    #[serde(default)]
+    pub next_way_id: Option<i64>,
     pub current_lane_index: Option<i32>,
     #[serde(default)]
     pub reports: Vec<NavigationReportInput>,
     #[serde(default)]
     pub traffic_vehicles: Vec<TrafficVehicleInput>,
     pub speed_mps: Option<f64>,
+    pub heading_degrees: Option<f64>,
     #[serde(default)]
     pub route_reacquire: bool,
     #[serde(default)]
     pub restriction_prohibited: bool,
     #[serde(default)]
     pub restriction_confidence: f64,
+    /// Stateful sessions pass their previous route progress so maneuver selection
+    /// and off-route decisions use the same monotonic cursor.
+    #[serde(default)]
+    pub previous_progress_meters: Option<f64>,
+    #[serde(default)]
+    pub spatial_graph: Option<SpatialGraphContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,13 +123,90 @@ pub struct RustDriverDecision {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RustRouteTracking {
+    pub next_maneuver_index: Option<usize>,
+    pub next_maneuver_distance_meters: Option<f64>,
+    pub maneuver_passed: bool,
+    pub matched_location: Option<Location>,
+    pub progress_meters: f64,
+    pub distance_from_route_meters: f64,
+    pub confidence: f64,
+    pub on_route: bool,
+    pub off_route: bool,
+    pub segment_index: Option<usize>,
+    pub distance_remaining_meters: Option<f64>,
+    pub destination_distance_meters: Option<f64>,
+    pub arrived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RustNavigationState {
+    pub phase: String,
+    pub session_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NavigationDecisionResponse {
     pub spatial_intelligence: RustSpatialIntelligence,
     pub spatial_guidance: RustSpatialGuidance,
     pub driver_decision: RustDriverDecision,
+    pub route_tracking: RustRouteTracking,
+    pub navigation_state: RustNavigationState,
 }
 
 fn clamp01(value: f64) -> f64 { value.max(0.0).min(1.0) }
+
+fn route_tracking(route: Option<&Route3DHighlight>, location: Option<Location>, previous_progress_meters: Option<f64>) -> RustRouteTracking {
+    let Some(route) = route else {
+        return RustRouteTracking { next_maneuver_index: None, next_maneuver_distance_meters: None, maneuver_passed: false, matched_location: location, progress_meters: 0.0, distance_from_route_meters: 999999.0, confidence: 0.0, on_route: false, off_route: true, segment_index: None, distance_remaining_meters: None, destination_distance_meters: None, arrived: false };
+    };
+    let polyline = route_polyline(route);
+    let Some(location) = location else {
+        return RustRouteTracking { next_maneuver_index: None, next_maneuver_distance_meters: None, maneuver_passed: false, matched_location: None, progress_meters: previous_progress_meters.unwrap_or(0.0), distance_from_route_meters: 999999.0, confidence: 0.0, on_route: false, off_route: true, segment_index: None, distance_remaining_meters: route.distance_meters, destination_distance_meters: None, arrived: false };
+    };
+    let Some(projection) = super::geometry::project_onto_polyline(&location, &polyline) else {
+        return RustRouteTracking { next_maneuver_index: None, next_maneuver_distance_meters: None, maneuver_passed: false, matched_location: Some(location), progress_meters: previous_progress_meters.unwrap_or(0.0), distance_from_route_meters: 999999.0, confidence: 0.0, on_route: false, off_route: true, segment_index: None, distance_remaining_meters: route.distance_meters, destination_distance_meters: None, arrived: false };
+    };
+    let progress = match previous_progress_meters {
+        Some(previous) => projection.distance_along_meters.max(previous),
+        None => projection.distance_along_meters,
+    };
+    let total = route.distance_meters.unwrap_or_else(|| polyline.windows(2).map(|pair| pair[0].distance_meters(&pair[1])).sum());
+    let destination = polyline.last().copied();
+    let destination_distance = destination.map(|point| location.distance_meters(&point));
+    let lateral_confidence = clamp01(1.0 - projection.distance_from_line_meters / 70.0);
+    let on_route = projection.distance_from_line_meters <= 65.0 && lateral_confidence >= 0.3;
+    // Being close to the destination is not enough: a parallel road, parking
+    // lot, or nearby street can be within 35m while still off the route.
+    let arrived = on_route && destination_distance.map(|distance| distance <= 35.0).unwrap_or(false);
+    let (next_maneuver_index, next_maneuver_distance_meters, maneuver_passed) = next_maneuver_state(route, progress);
+    let snapped = if lateral_confidence >= 0.3 {
+        let a = polyline[projection.segment_index];
+        let b = polyline[(projection.segment_index + 1).min(polyline.len() - 1)];
+        let before = polyline[..projection.segment_index].windows(2).map(|pair| pair[0].distance_meters(&pair[1])).sum::<f64>();
+        let segment_len = a.distance_meters(&b).max(0.001);
+        let local = ((progress - before) / segment_len).clamp(0.0, 1.0);
+        Some(Location { lat: a.lat + (b.lat - a.lat) * local, lng: a.lng + (b.lng - a.lng) * local })
+    } else { Some(location) };
+    RustRouteTracking { next_maneuver_index, next_maneuver_distance_meters, maneuver_passed, matched_location: snapped, progress_meters: progress, distance_from_route_meters: projection.distance_from_line_meters, confidence: lateral_confidence, on_route, off_route: !on_route && !arrived, segment_index: Some(projection.segment_index), distance_remaining_meters: Some((total - progress).max(0.0)), destination_distance_meters: destination_distance, arrived }
+}
+
+
+
+fn next_maneuver_state(route: &Route3DHighlight, progress_meters: f64) -> (Option<usize>, Option<f64>, bool) {
+    let polyline = route_polyline(route);
+    if polyline.len() < 2 || route.maneuvers.is_empty() {
+        return (None, None, false);
+    }
+    let next = route.maneuvers.iter().enumerate().find_map(|(index, maneuver)| {
+        let projection = super::geometry::project_onto_polyline(&maneuver.location, &polyline)?;
+        (projection.distance_along_meters >= progress_meters - 8.0).then_some((index, projection.distance_along_meters))
+    });
+    match next {
+        Some((index, distance)) => (Some(index), Some((distance - progress_meters).max(0.0)), false),
+        None => (None, None, true),
+    }
+}
 
 fn classify_road(highway: Option<&str>) -> &'static str {
     match highway {
@@ -149,17 +236,16 @@ fn route_polyline(route: &Route3DHighlight) -> Vec<Location> {
     route.segments.iter().flat_map(|segment| segment.coords.iter().map(|point| Location { lat: point.lat, lng: point.lng })).collect()
 }
 
-fn next_maneuver(route: Option<&Route3DHighlight>, location: Location) -> Option<(Maneuver, f64)> {
+fn next_maneuver_at_progress(route: Option<&Route3DHighlight>, progress_meters: f64) -> Option<(Maneuver, f64)> {
     let route = route?;
     let polyline = route_polyline(route);
     if polyline.len() < 2 || route.maneuvers.is_empty() { return None; }
-    let current = super::geometry::project_onto_polyline(&location, &polyline)?;
     let mut best: Option<(usize, Maneuver, f64)> = None;
     for (index, maneuver) in route.maneuvers.iter().enumerate() {
         let projection = super::geometry::project_onto_polyline(&maneuver.location, &polyline);
         let Some(projection) = projection else { continue; };
-        let delta = projection.distance_along_meters - current.distance_along_meters;
-        if delta < -18.0 { continue; }
+        let delta = projection.distance_along_meters - progress_meters;
+        if delta < -8.0 { continue; }
         if best.as_ref().map(|(_, _, distance)| delta < *distance).unwrap_or(true) {
             best = Some((index, maneuver.clone(), delta.max(0.0)));
         }
@@ -253,15 +339,20 @@ fn intersection_intelligence(maneuver: Option<&Maneuver>, distance: Option<f64>)
 
 pub fn analyze(request: NavigationDecisionRequest) -> NavigationDecisionResponse {
     let location = request.location.unwrap_or(Location { lat: 0.0, lng: 0.0 });
-    let road = request.scene.as_ref().and_then(|scene| {
-        request.current_way_id.and_then(|id| scene.roads.iter().find(|road| road.osm_id == Some(id as u64)).cloned())
-            .or_else(|| nearest_road(location, &scene.roads))
+    let graph = request.spatial_graph.clone().or_else(|| request.scene.as_ref().map(SpatialGraphContext::from_scene));
+    let road = graph.as_ref().and_then(|graph| {
+        request.current_way_id.and_then(|id| graph.road_by_way_id(id)).or_else(|| graph.nearest_road(&location))
+    }).map(|road| SceneRoad {
+        osm_id: road.way_id.map(|id| id as u64), node_ids: road.node_ids, geometry: road.geometry.iter().map(|p| crate::models::SceneCoord { lat: p.lat, lng: p.lng }).collect(),
+        highway: road.highway, name: road.name, lanes: road.lanes, oneway: road.oneway, oneway_reverse: road.oneway_reverse, surface: road.surface, smoothness: road.smoothness, lit: false,
+        maxspeed: road.maxspeed_kph.map(|v| format!("{} km/h", v)), bridge: road.bridge, tunnel: road.tunnel, turn_lanes: road.turn_lanes, change_lanes: road.change_lanes, destination_lanes: road.destination_lanes, toll: road.toll
     });
-    let next = next_maneuver(request.route.as_ref(), location);
-    let maneuver_distance = next.as_ref().map(|(_, distance)| *distance);
+    let tracking = route_tracking(request.route.as_ref(), request.location, request.previous_progress_meters);
+    let next = tracking.next_maneuver_index.and_then(|_| next_maneuver_at_progress(request.route.as_ref(), tracking.progress_meters));
+    let maneuver_distance = tracking.next_maneuver_distance_meters.or_else(|| next.as_ref().map(|(_, distance)| *distance));
     let maneuver = next.as_ref().map(|(maneuver, _)| maneuver);
-    let traffic_count = count_nearby(location, request.traffic_vehicles.iter().map(|v| v.location), 120.0);
-    let reports_count = count_nearby(location, request.reports.iter().map(|r| r.location), 150.0);
+    let traffic_count = count_nearby(location, request.traffic_vehicles.iter().take(2048).map(|v| v.location), 120.0);
+    let reports_count = count_nearby(location, request.reports.iter().take(512).map(|r| r.location), 150.0);
     let nearby_signals = request.scene.as_ref().map(|s| count_nearby(location, s.signals.iter().map(|p| Location { lat: p.lat, lng: p.lng }), 80.0)).unwrap_or(0);
     let nearby_crossings = request.scene.as_ref().map(|s| count_nearby(location, s.crossings.iter().map(|p| Location { lat: p.lat, lng: p.lng }), 80.0)).unwrap_or(0);
     let nearby_stops = request.scene.as_ref().map(|s| count_nearby(location, s.stops.iter().map(|p| Location { lat: p.lat, lng: p.lng }), 100.0)).unwrap_or(0);
@@ -280,7 +371,8 @@ pub fn analyze(request: NavigationDecisionRequest) -> NavigationDecisionResponse
         + route_evidence
         + if request.scene.is_some() { 0.20 } else { 0.0 })
         .clamp(0.0, 1.0);
-    let hazard = hazard_intelligence(&request.reports, traffic_count);
+    let bounded_reports = request.reports.iter().take(512).cloned().collect::<Vec<_>>();
+    let hazard = hazard_intelligence(&bounded_reports, traffic_count);
     let lane = lane_intelligence(road.as_ref(), maneuver, request.current_lane_index);
     let intersection = intersection_intelligence(maneuver, maneuver_distance);
     let speed_limit = parse_speed(road.as_ref().and_then(|r| r.maxspeed.as_deref()));
@@ -325,8 +417,14 @@ pub fn analyze(request: NavigationDecisionRequest) -> NavigationDecisionResponse
     }
 
     let base_confidence = clamp01(spatial.confidence.min(guidance.confidence));
-    let driver = if request.restriction_prohibited && request.restriction_confidence >= 0.65 {
-        RustDriverDecision { action: "reroute".into(), priority: "critical".into(), confidence: clamp01(request.restriction_confidence), reason: "prohibited-turn-or-route-restriction".into(), target_speed_mps: None, lane_change_direction: lane.lane_change_direction.clone(), target_lane_index: lane.recommended_lane_indices.first().copied() }
+    let graph_restriction = graph.as_ref().and_then(|graph| {
+        graph.restriction_between(request.current_way_id, request.next_way_id).map(|restriction| restriction.restriction.clone())
+    });
+    let restriction_blocked = request.restriction_prohibited && request.restriction_confidence >= 0.65 || graph_restriction.as_ref().map(|value| value.starts_with("no_") || value.starts_with("only_")).unwrap_or(false);
+    let driver = if request.route.is_some() && (tracking.off_route || request.route_reacquire) {
+        RustDriverDecision { action: "reroute".into(), priority: "critical".into(), confidence: tracking.confidence.max(base_confidence), reason: if tracking.off_route { "off-route" } else { "route-reacquisition" }.into(), target_speed_mps: None, lane_change_direction: lane.lane_change_direction.clone(), target_lane_index: lane.recommended_lane_indices.first().copied() }
+    } else if restriction_blocked {
+        RustDriverDecision { action: "reroute".into(), priority: "critical".into(), confidence: clamp01(request.restriction_confidence), reason: graph_restriction.as_deref().unwrap_or("prohibited-turn-or-route-restriction").to_string(), target_speed_mps: None, lane_change_direction: lane.lane_change_direction.clone(), target_lane_index: lane.recommended_lane_indices.first().copied() }
     } else if hazard.level == "critical" {
         RustDriverDecision { action: "high-alert".into(), priority: "critical".into(), confidence: clamp01(hazard.confidence.max(base_confidence)), reason: if hazard.nearby_closed_lanes > 0 { "closed-lane-nearby" } else { "road-hazard-nearby" }.into(), target_speed_mps: guidance.target_speed_mps, lane_change_direction: lane.lane_change_direction.clone(), target_lane_index: lane.recommended_lane_indices.first().copied() }
     } else if intersection.complexity == "complex" && maneuver_distance.map(|d| d <= intersection.preparation_distance_meters).unwrap_or(false) {
@@ -339,7 +437,14 @@ pub fn analyze(request: NavigationDecisionRequest) -> NavigationDecisionResponse
         RustDriverDecision { action: guidance.action.clone(), priority: guidance.priority.clone(), confidence: base_confidence, reason: guidance.reason.clone(), target_speed_mps: guidance.target_speed_mps, lane_change_direction: lane.lane_change_direction.clone(), target_lane_index: lane.recommended_lane_indices.first().copied() }
     };
 
-    NavigationDecisionResponse { spatial_intelligence: spatial, spatial_guidance: guidance, driver_decision: driver }
+    let phase = if request.route.is_none() { "idle" } else if tracking.arrived { "arrived" } else if request.route_reacquire || tracking.off_route { "rerouting" } else { "navigating" };
+    NavigationDecisionResponse {
+        spatial_intelligence: spatial,
+        spatial_guidance: guidance,
+        driver_decision: driver,
+        route_tracking: tracking,
+        navigation_state: RustNavigationState { phase: phase.into(), session_active: request.route.is_some() },
+    }
 }
 
 #[cfg(test)]
@@ -380,17 +485,59 @@ mod tests {
             route: Some(straight_route()),
             scene: None,
             current_way_id: None,
+            next_way_id: None,
             current_lane_index: None,
             reports: vec![],
             traffic_vehicles: vec![],
             speed_mps: Some(8.0),
+            heading_degrees: None,
             route_reacquire: false,
             restriction_prohibited: false,
             restriction_confidence: 0.0,
+            previous_progress_meters: None,
+            spatial_graph: None,
         });
         assert_eq!(result.spatial_intelligence.maneuver, "turn");
         assert!(result.spatial_intelligence.maneuver_distance_meters.unwrap() > 0.0);
         assert_eq!(result.spatial_guidance.action, "prepare");
+    }
+
+    #[test]
+    fn route_tracking_owns_progress_and_off_route_state() {
+        let route = straight_route();
+        let on = route_tracking(Some(&route), Some(Location { lat: 0.0, lng: 0.004 }), None);
+        assert!(on.on_route);
+        assert!(!on.off_route);
+        assert!(on.progress_meters > 300.0);
+        let farther = route_tracking(Some(&route), Some(Location { lat: 0.002, lng: 0.004 }), Some(on.progress_meters));
+        assert!(farther.off_route);
+        assert!(farther.progress_meters >= on.progress_meters);
+    }
+
+    #[test]
+    fn route_tracking_advances_to_the_next_maneuver_without_browser_matching() {
+        let mut route = straight_route();
+        route.maneuvers.push(Maneuver {
+            maneuver_type: "turn".into(),
+            modifier: Some("left".into()),
+            location: Location { lat: 0.0, lng: 0.009 },
+            bearing_before: 90.0,
+            instruction: "Turn left".into(),
+            is_complex: false,
+            lanes: None,
+        });
+        let tracking = route_tracking(Some(&route), Some(Location { lat: 0.0, lng: 0.0085 }), None);
+        assert_eq!(tracking.next_maneuver_index, Some(1));
+        assert!(tracking.next_maneuver_distance_meters.unwrap() > 0.0);
+        assert!(!tracking.maneuver_passed);
+    }
+
+    #[test]
+    fn route_tracking_reports_maneuvers_complete_after_progress() {
+        let route = straight_route();
+        let tracking = route_tracking(Some(&route), Some(Location { lat: 0.0, lng: 0.0095 }), None);
+        assert!(tracking.maneuver_passed);
+        assert_eq!(tracking.next_maneuver_index, None);
     }
 
     #[test]
@@ -400,6 +547,7 @@ mod tests {
             route: Some(straight_route()),
             scene: None,
             current_way_id: None,
+            next_way_id: None,
             current_lane_index: None,
             reports: vec![NavigationReportInput {
                 location: Location { lat: 0.0, lng: 0.004 },
@@ -408,13 +556,86 @@ mod tests {
             }],
             traffic_vehicles: vec![],
             speed_mps: Some(10.0),
+            heading_degrees: None,
             route_reacquire: false,
             restriction_prohibited: false,
             restriction_confidence: 0.0,
+            previous_progress_meters: None,
+            spatial_graph: None,
         });
         assert_eq!(result.spatial_guidance.action, "high-alert");
         assert_eq!(result.driver_decision.action, "high-alert");
     }
+    #[test]
+    fn off_route_raw_gps_forces_reroute_and_state_consistency() {
+        let route = straight_route();
+        let result = analyze(NavigationDecisionRequest {
+            location: Some(Location { lat: 0.002, lng: 0.004 }),
+            route: Some(route),
+            scene: None,
+            current_way_id: None,
+            next_way_id: None,
+            current_lane_index: None,
+            reports: vec![],
+            traffic_vehicles: vec![],
+            speed_mps: Some(8.0),
+            heading_degrees: None,
+            route_reacquire: false,
+            restriction_prohibited: false,
+            restriction_confidence: 0.0,
+            previous_progress_meters: None,
+            spatial_graph: None,
+        });
+        assert!(result.route_tracking.off_route);
+        assert_eq!(result.driver_decision.action, "reroute");
+        assert_eq!(result.navigation_state.phase, "rerouting");
+    }
+
+    #[test]
+    fn arrival_requires_being_on_route() {
+        let route = straight_route();
+        let on_route = analyze(NavigationDecisionRequest {
+            location: Some(Location { lat: 0.0, lng: 0.0099 }),
+            route: Some(route.clone()),
+            scene: None, current_way_id: None, next_way_id: None, current_lane_index: None,
+            reports: vec![], traffic_vehicles: vec![], speed_mps: None, heading_degrees: None,
+            route_reacquire: false, restriction_prohibited: false, restriction_confidence: 0.0,
+            previous_progress_meters: None,
+            spatial_graph: None,
+        });
+        assert!(on_route.route_tracking.arrived);
+
+        let off_route = analyze(NavigationDecisionRequest {
+            location: Some(Location { lat: 0.00025, lng: 0.0099 }),
+            route: Some(route),
+            scene: None, current_way_id: None, next_way_id: None, current_lane_index: None,
+            reports: vec![], traffic_vehicles: vec![], speed_mps: None, heading_degrees: None,
+            route_reacquire: false, restriction_prohibited: false, restriction_confidence: 0.0,
+            previous_progress_meters: None,
+            spatial_graph: None,
+        });
+        assert!(!off_route.route_tracking.arrived);
+        assert!(off_route.route_tracking.off_route);
+    }
+
+    #[test]
+    fn session_progress_is_monotonic_and_maneuver_cursor_uses_it() {
+        let mut session = NavigationSession::new(NavigationSessionStart {
+            route: Some(straight_route()), scene: None, current_way_id: None, spatial_graph: None,
+        });
+        let first = session.decide(NavigationSessionObservation {
+            location: Some(Location { lat: 0.0, lng: 0.004 }), current_way_id: None, next_way_id: None, current_lane_index: None,
+            reports: vec![], traffic_vehicles: vec![], speed_mps: None, heading_degrees: None,
+            route_reacquire: false, restriction_prohibited: false, restriction_confidence: 0.0,
+        });
+        let second = session.decide(NavigationSessionObservation {
+            location: Some(Location { lat: 0.0, lng: 0.003 }), current_way_id: None, next_way_id: None, current_lane_index: None,
+            reports: vec![], traffic_vehicles: vec![], speed_mps: None, heading_degrees: None,
+            route_reacquire: false, restriction_prohibited: false, restriction_confidence: 0.0,
+        });
+        assert!(second.route_tracking.progress_meters >= first.route_tracking.progress_meters);
+    }
+
 }
 
 
@@ -426,18 +647,23 @@ pub struct NavigationSessionStart {
     pub route: Option<Route3DHighlight>,
     pub scene: Option<SceneContext>,
     pub current_way_id: Option<i64>,
+    #[serde(default)]
+    pub spatial_graph: Option<SpatialGraphContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NavigationSessionObservation {
     pub location: Option<Location>,
     pub current_way_id: Option<i64>,
+    #[serde(default)]
+    pub next_way_id: Option<i64>,
     pub current_lane_index: Option<i32>,
     #[serde(default)]
     pub reports: Vec<NavigationReportInput>,
     #[serde(default)]
     pub traffic_vehicles: Vec<TrafficVehicleInput>,
     pub speed_mps: Option<f64>,
+    pub heading_degrees: Option<f64>,
     #[serde(default)]
     pub route_reacquire: bool,
     #[serde(default)]
@@ -451,6 +677,8 @@ pub struct NavigationSessionContextUpdate {
     pub route: Option<Route3DHighlight>,
     pub scene: Option<SceneContext>,
     pub current_way_id: Option<i64>,
+    #[serde(default)]
+    pub spatial_graph: Option<SpatialGraphContext>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -463,16 +691,19 @@ pub struct NavigationSession {
     pub route: Option<Route3DHighlight>,
     pub scene: Option<SceneContext>,
     pub current_way_id: Option<i64>,
+    pub spatial_graph: Option<SpatialGraphContext>,
+    pub last_progress_meters: Option<f64>,
 }
 
 impl NavigationSession {
     pub fn new(start: NavigationSessionStart) -> Self {
-        Self { route: start.route, scene: start.scene, current_way_id: start.current_way_id }
+        Self { route: start.route, scene: start.scene, current_way_id: start.current_way_id, spatial_graph: start.spatial_graph, last_progress_meters: None }
     }
 
     pub fn update_context(&mut self, update: NavigationSessionContextUpdate) {
         if update.route.is_some() {
             self.route = update.route;
+            self.last_progress_meters = None;
         }
         if update.scene.is_some() {
             self.scene = update.scene;
@@ -480,24 +711,33 @@ impl NavigationSession {
         if update.current_way_id.is_some() {
             self.current_way_id = update.current_way_id;
         }
+        if update.spatial_graph.is_some() {
+            self.spatial_graph = update.spatial_graph;
+        }
     }
 
     pub fn decide(&mut self, observation: NavigationSessionObservation) -> NavigationDecisionResponse {
         if observation.current_way_id.is_some() {
             self.current_way_id = observation.current_way_id;
         }
-        analyze(NavigationDecisionRequest {
+        let decision = analyze(NavigationDecisionRequest {
             location: observation.location,
             route: self.route.clone(),
             scene: self.scene.clone(),
             current_way_id: self.current_way_id,
+            next_way_id: observation.next_way_id,
             current_lane_index: observation.current_lane_index,
             reports: observation.reports,
             traffic_vehicles: observation.traffic_vehicles,
             speed_mps: observation.speed_mps,
+            heading_degrees: observation.heading_degrees,
             route_reacquire: observation.route_reacquire,
             restriction_prohibited: observation.restriction_prohibited,
             restriction_confidence: observation.restriction_confidence,
-        })
+            previous_progress_meters: self.last_progress_meters,
+            spatial_graph: self.spatial_graph.clone(),
+        });
+        self.last_progress_meters = Some(decision.route_tracking.progress_meters);
+        decision
     }
 }
